@@ -73,6 +73,8 @@ interface PastRunsViewProps {
   runs: RunsPayload | null;
   activeRun: string | null;
   onSelectRun: (name: string) => void;
+  /** Web UI: open a launched scan that has not produced run data yet. */
+  onSelectPending?: (name: string) => void;
   onVerified: () => void;
 }
 
@@ -80,6 +82,7 @@ export default function PastRunsView({
   runs,
   activeRun,
   onSelectRun,
+  onSelectPending,
   onVerified,
 }: PastRunsViewProps) {
   const count = runs?.count ?? 0;
@@ -125,7 +128,9 @@ export default function PastRunsView({
     );
   }
 
-  if (runs.runs.length === 0) {
+  const pending = runs.pending ?? [];
+
+  if (runs.runs.length === 0 && pending.length === 0) {
     return (
       <div className="rounded-xl border border-[#222] bg-[rgba(255,255,255,0.02)] p-8 text-center text-sm text-[#888]">
         No past runs found on this machine yet.
@@ -135,6 +140,33 @@ export default function PastRunsView({
 
   return (
     <div className="space-y-2">
+      {pending.map((job) => (
+        <button
+          key={`pending-${job.name}`}
+          onClick={() => onSelectPending?.(job.name)}
+          className="animate-card-in group flex w-full cursor-pointer items-center gap-4 rounded-lg border border-[#222] bg-[rgba(255,255,255,0.02)] px-4 py-3 text-left transition-colors hover:border-[#444]"
+        >
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2">
+              <span className="truncate text-sm font-medium text-white">{runTitle(job.target, job.name)}</span>
+              <span
+                className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
+                  job.active ? "text-amber-300" : "text-red-400"
+                }`}
+                style={{ border: `1px solid ${job.active ? "rgba(252,211,77,0.3)" : "rgba(248,113,113,0.3)"}` }}
+              >
+                {job.active ? "Starting" : `Failed to start${job.exit_code != null ? ` (exit ${job.exit_code})` : ""}`}
+              </span>
+            </div>
+            <div className="mt-0.5 text-xs text-[#666]">
+              {job.scan_mode && <span className="capitalize">{job.scan_mode}</span>}
+              {job.scan_mode && " · "}
+              <span className="font-mono">{job.name}</span>
+            </div>
+          </div>
+          <ChevronRight className="h-4 w-4 flex-shrink-0 text-[#555] transition-colors group-hover:text-[#aaa]" aria-hidden="true" />
+        </button>
+      ))}
       {runs.runs.map((run: RunListEntry) => {
         const active = run.name === activeRun;
         const date = formatTimeAgo(run.start_time) ?? formatTimeAgo(run.end_time);
@@ -155,6 +187,12 @@ export default function PastRunsView({
                 {active && (
                   <span className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-emerald-400" style={{ border: "1px solid rgba(16,185,129,0.3)" }}>
                     Active
+                  </span>
+                )}
+                {run.active && (
+                  <span className="inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-emerald-300" style={{ border: "1px solid rgba(16,185,129,0.3)" }}>
+                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                    Running
                   </span>
                 )}
               </div>

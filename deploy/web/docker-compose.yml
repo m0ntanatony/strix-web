@@ -1,0 +1,30 @@
+# Permanent Strix web UI.
+#
+#   cp deploy/web/.env.example deploy/web/.env   # set STRIX_WEB_PASSWORD, STRIX_DATA_DIR
+#   docker compose -f deploy/web/docker-compose.yml up -d --build
+#
+# Then open http://<host>:8420 (or put a TLS reverse proxy in front).
+services:
+  strix-web:
+    build:
+      context: ../..
+      dockerfile: deploy/web/Dockerfile
+    image: strix-web:latest
+    container_name: strix-web
+    restart: unless-stopped
+    # Scans publish their sandbox ports on the host's 127.0.0.1, so the web
+    # container shares the host network to reach them. The UI listens on
+    # STRIX_WEB_HOST:STRIX_WEB_PORT of the host directly.
+    network_mode: host
+    env_file: .env
+    environment:
+      STRIX_WEB_DATA_DIR: ${STRIX_DATA_DIR:?set STRIX_DATA_DIR in .env}
+      # Settings saved in the UI live under the data dir, so they persist.
+      HOME: ${STRIX_DATA_DIR}
+    volumes:
+      # Sandboxes are started by the HOST Docker daemon, which resolves bind
+      # mounts (cloned repositories) on the host: mount the data directory at
+      # the identical absolute path inside the container.
+      - ${STRIX_DATA_DIR}:${STRIX_DATA_DIR}
+      - /var/run/docker.sock:/var/run/docker.sock
+    stop_grace_period: 60s

@@ -64,6 +64,7 @@ Additional commands:
   strix cloud ...          Use the managed Strix platform
   strix auth ...           Manage model-subscription sign-in
   strix view [RUN]         View a completed or running scan
+  strix web                Serve the web UI (launch, steer and browse scans)
   strix completions SHELL  Generate zsh, bash, or fish tab completion
 """
 
@@ -448,6 +449,13 @@ def main() -> None:
 
         run_view(sys.argv[2:])
         return
+
+    # `strix web` serves the persistent, password-protected web UI that can
+    # launch and control scans; like `view` it needs no target or scan setup.
+    if len(sys.argv) > 1 and sys.argv[1] == "web":
+        from strix.interface.web.cli import run_web
+
+        sys.exit(run_web(sys.argv[2:]))
 
     # `strix auth …` manages model-subscription sign-in and exits; it needs no
     # target, Docker, or scan setup.

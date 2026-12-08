@@ -1,0 +1,234 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  Download,
+  FileText,
+  Loader2,
+  Play,
+  ScrollText,
+  Square,
+  Trash2,
+} from "lucide-react";
+import {
+  deleteScan,
+  downloadUrl,
+  fetchScanLog,
+  resumeScan,
+  stopScan,
+  type DownloadFormat,
+  type JobStatus,
+  type RunWebInfo,
+} from "@/data/serverSource";
+import { cn } from "@/lib/utils";
+
+const button =
+  "inline-flex items-center gap-1.5 rounded-lg border border-[#333] px-3 py-1.5 text-xs font-medium text-[#ddd] transition-colors hover:border-[#555] hover:bg-white/[0.05] disabled:opacity-40";
+
+const DOWNLOADS: { format: DownloadFormat; label: string }[] = [
+  { format: "pdf", label: "PDF report" },
+  { format: "md", label: "Markdown report" },
+  { format: "json", label: "Findings (JSON)" },
+  { format: "sarif", label: "Findings (SARIF)" },
+];
+
+/**
+ * Lifecycle controls for one run in the web UI: stop a live scan, resume an
+ * interrupted one, open its process log, download reports, or delete it.
+ */
+export function RunControls({
+  run,
+  info,
+  finished,
+  onChanged,
+  onOpenLog,
+  onDeleted,
+}: {
+  run: string;
+  info: RunWebInfo | null;
+  finished: boolean;
+  onChanged: () => void;
+  onOpenLog: () => void;
+  onDeleted: () => void;
+}) {
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const active = info?.active ?? false;
+
+  const act = async (name: string, fn: () => Promise<{ ok: boolean; error?: string }>) => {
+    setBusy(name);
+    setError(null);
+    const result = await fn();
+    setBusy(null);
+    if (!result.ok) setError(result.error ?? "Action failed.");
+    else onChanged();
+    return result.ok;
+  };
+
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-2">
+        {active && (
+          <button
+            className={cn(button, "border-red-500/40 text-red-300 hover:border-red-500/70")}
+            disabled={busy !== null}
+            onClick={() => {
+              if (window.confirm("Stop this scan? Findings so far are kept and it can be resumed.")) {
+                void act("stop", () => stopScan(run));
+              }
+            }}
+          >
+            {busy === "stop" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Square className="h-3.5 w-3.5" />}
+            Stop scan
+          </button>
+        )}
+        {!active && info?.resumable && (
+          <button
+            className={cn(button, "border-emerald-500/40 text-emerald-300 hover:border-emerald-500/70")}
+            disabled={busy !== null}
+            onClick={() => void act("resume", () => resumeScan(run))}
+          >
+            {busy === "resume" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+            Resume
+          </button>
+        )}
+        {(info?.job?.has_log ?? false) && (
+          <button className={button} onClick={onOpenLog}>
+            <ScrollText className="h-3.5 w-3.5" /> Process log
+          </button>
+        )}
+        <DownloadMenu run={run} finished={finished} />
+        {!active && (
+          <button
+            className={cn(button, "ml-auto hover:text-red-300")}
+            disabled={busy !== null}
+            onClick={async () => {
+              if (window.confirm(`Delete run "${run}" and all of its files? This cannot be undone.`)) {
+                if (await act("delete", () => deleteScan(run))) onDeleted();
+              }
+            }}
+          >
+            {busy === "delete" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+            Delete
+          </button>
+        )}
+      </div>
+      {info?.stale && (
+        <p className="text-xs text-amber-300/90">
+          The scan process for this run is no longer running (the server or container may have restarted).
+          Resume it to continue where it stopped.
+        </p>
+      )}
+      {error && <p className="text-xs text-red-400">{error}</p>}
+    </div>
+  );
+}
+
+function DownloadMenu({ run, finished }: { run: string; finished: boolean }) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [open]);
+  return (
+    <div className="relative" ref={ref}>
+      <button className={button} onClick={() => setOpen((o) => !o)}>
+        <Download className="h-3.5 w-3.5" /> Download
+      </button>
+      {open && (
+        <div className="absolute left-0 z-50 mt-1.5 w-56 overflow-hidden rounded-lg border border-[#333] bg-[#0a0a0a] py-1 shadow-2xl">
+          {!finished && (
+            <p className="px-3 py-1.5 text-[11px] text-[#777]">The scan is still running; reports are partial.</p>
+          )}
+          {DOWNLOADS.map((d) => (
+            <a
+              key={d.format}
+              href={downloadUrl(run, d.format)}
+              onClick={() => setOpen(false)}
+              className="flex items-center gap-2 px-3 py-2 text-sm text-[#ccc] hover:bg-white/[0.06] hover:text-white"
+            >
+              <FileText className="h-3.5 w-3.5 text-[#777]" />
+              {d.label}
+            </a>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Tails a web-launched scan's stdout/stderr, polling while it is active. */
+export function ScanLogView({ run, embedded = false }: { run: string; embedded?: boolean }) {
+  const [log, setLog] = useState("");
+  const [job, setJob] = useState<JobStatus | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [follow, setFollow] = useState(true);
+  const preRef = useRef<HTMLPreElement>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const tick = async () => {
+      try {
+        const data = await fetchScanLog(run);
+        if (cancelled) return;
+        setLog(data.log);
+        setJob(data.job);
+        setError(null);
+        if (data.job?.active) timer = setTimeout(tick, 2000);
+      } catch {
+        if (!cancelled) {
+          setError("Could not load the log.");
+          timer = setTimeout(tick, 4000);
+        }
+      }
+    };
+    void tick();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [run]);
+
+  useEffect(() => {
+    if (follow && preRef.current) preRef.current.scrollTop = preRef.current.scrollHeight;
+  }, [log, follow]);
+
+  const state = job?.active ? "running" : (job?.state ?? "unknown");
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center gap-3">
+        {!embedded && (
+          <>
+            <ScrollText className="w-5 h-5 text-[#888]" aria-hidden="true" />
+            <h1 className="text-2xl font-semibold text-white">Process log</h1>
+            <span className="font-mono text-sm text-[#888]">{run}</span>
+          </>
+        )}
+        <span
+          className={cn(
+            "rounded-full px-2 py-0.5 text-[11px] font-semibold capitalize",
+            job?.active ? "bg-emerald-500/10 text-emerald-300" : "bg-white/[0.06] text-[#aaa]"
+          )}
+        >
+          {state}
+          {!job?.active && job?.exit_code != null ? ` (exit ${job.exit_code})` : ""}
+        </span>
+        <label className="ml-auto inline-flex items-center gap-1.5 text-xs text-[#888]">
+          <input type="checkbox" checked={follow} onChange={(e) => setFollow(e.target.checked)} />
+          Follow
+        </label>
+      </div>
+      {error && <p className="text-sm text-red-400">{error}</p>}
+      <pre
+        ref={preRef}
+        className="h-[65vh] overflow-auto rounded-xl border border-[#222] bg-[#050505] p-4 font-mono text-xs leading-relaxed text-[#bbb] whitespace-pre-wrap break-words"
+      >
+        {log || (job?.active ? "Waiting for output…" : "No output.")}
+      </pre>
+    </div>
+  );
+}

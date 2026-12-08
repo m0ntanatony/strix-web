@@ -7,6 +7,9 @@ import {
   Mail,
   LogOut,
   ChevronsUpDown,
+  Plus,
+  ScrollText,
+  Settings,
 } from "lucide-react";
 import { LuGitPullRequestArrow } from "react-icons/lu";
 import { VscExtensions } from "react-icons/vsc";
@@ -16,6 +19,7 @@ import { ctaUrl, trackCta } from "@/lib/cta";
 import { UpgradeModal } from "@/components/UpgradeModal";
 import type { McpConnectionStatus } from "@/data/serverSource";
 import type { View } from "@/App";
+import { useWebMode } from "@/lib/web-mode";
 
 /**
  * Persistent left rail: a black rail with a right hairline border, an
@@ -47,6 +51,8 @@ interface SidebarProps {
   onOpenEmail: () => void;
   onOpenHistory: () => void;
   onForget: () => void;
+  /** Web UI: the active run has a process log to open. */
+  hasLog?: boolean;
 }
 
 function readInt(key: string, fallback: number): number {
@@ -73,7 +79,9 @@ export default function Sidebar({
   onOpenEmail,
   onOpenHistory,
   onForget,
+  hasLog = false,
 }: SidebarProps) {
+  const { web, username } = useWebMode();
   const [width, setWidth] = useState(() => {
     const w = readInt(WIDTH_KEY, DEFAULT_WIDTH);
     return Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, w));
@@ -192,12 +200,19 @@ export default function Sidebar({
           <div className="flex flex-row py-1 px-2">
             <div className="flex h-10 w-full flex-row items-center">
               <a
-                href={ctaUrl("https://app.strix.ai", "logo")}
-                target="_blank"
+                href={web ? "./" : ctaUrl("https://app.strix.ai", "logo")}
+                target={web ? undefined : "_blank"}
                 rel="noopener noreferrer"
-                onClick={() => trackCta("logo", "sidebar")}
+                onClick={(e) => {
+                  if (web) {
+                    e.preventDefault();
+                    onSelectView("overview");
+                    return;
+                  }
+                  trackCta("logo", "sidebar");
+                }}
                 className="flex flex-1 flex-row items-center gap-2 rounded-md py-2 pl-2.5 pr-1 min-w-0 transition-colors hover:bg-[rgba(255,255,255,0.06)]"
-                title="Open Strix Cloud"
+                title={web ? "Strix" : "Open Strix Cloud"}
               >
                 <span
                   className="flex flex-shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-emerald-400 to-cyan-500"
@@ -208,10 +223,11 @@ export default function Sidebar({
                 <span className="flex flex-1 flex-row items-center gap-2 min-w-0">
                   <span className="truncate min-w-0 text-[14px] font-medium text-[#ededed]">Strix</span>
                   <span className="flex h-5 flex-shrink-0 items-center rounded px-2 text-[11px] font-medium text-[#888] bg-[rgba(255,255,255,0.08)]">
-                    Local
+                    {web ? "Web" : "Local"}
                   </span>
                 </span>
               </a>
+              {!web && (
               <a
                 href={ctaUrl("https://app.strix.ai", "logo")}
                 target="_blank"
@@ -222,6 +238,7 @@ export default function Sidebar({
               >
                 <ChevronsUpDown className="h-4 w-4 text-[#666]" />
               </a>
+              )}
             </div>
           </div>
         </header>
@@ -229,6 +246,14 @@ export default function Sidebar({
         {/* Navigation */}
         <nav className="relative min-w-[160px] flex-1 overflow-y-auto overflow-x-clip scrollbar-thin pb-10 pt-2">
           <div className="relative flex flex-col gap-px px-2">
+            {web && (
+              <NavItem
+                icon={<Plus className="h-4 w-4" />}
+                label="New scan"
+                active={view === "launch"}
+                onClick={() => onSelectView("launch")}
+              />
+            )}
             <NavItem
               icon={<ProjectsIcon />}
               label="Pentest Overview"
@@ -254,6 +279,14 @@ export default function Sidebar({
             {mcpConnections.length > 0 && (
               <McpConnectionsPanel connections={mcpConnections} inUse={mcpInUse} />
             )}
+            {web && hasLog && (
+              <NavItem
+                icon={<ScrollText className="h-4 w-4" />}
+                label="Process log"
+                active={view === "log"}
+                onClick={() => onSelectView("log")}
+              />
+            )}
             <NavItem
               icon={<History className="h-4 w-4" />}
               label="Past runs"
@@ -261,7 +294,15 @@ export default function Sidebar({
               active={view === "history"}
               onClick={onOpenHistory}
             />
-            {finished && (
+            {web && (
+              <NavItem
+                icon={<Settings className="h-4 w-4" />}
+                label="Settings"
+                active={view === "settings"}
+                onClick={() => onSelectView("settings")}
+              />
+            )}
+            {finished && !web && (
               <NavItem
                 icon={<Mail className="h-4 w-4" />}
                 label="Export report"
@@ -269,6 +310,8 @@ export default function Sidebar({
                 onClick={onOpenEmail}
               />
             )}
+            {!web && (
+            <>
             <NavItem
               icon={<IoChatbubblesOutline className="h-4 w-4" />}
               label="Feedback & support"
@@ -311,13 +354,33 @@ export default function Sidebar({
                 )
               }
             />
+            </>
+            )}
           </div>
         </nav>
 
         {/* User footer — verified-email footer. */}
         <section className="flex min-w-[160px] flex-col gap-0.5" ref={userMenuRef}>
           <div className="relative p-2">
-            {verified && email ? (
+            {web ? (
+              <button
+                onClick={() => setShowUserMenu((v) => !v)}
+                className="relative flex w-full cursor-pointer items-center gap-2 rounded-md bg-transparent px-2.5 py-2 transition-colors hover:bg-[rgba(255,255,255,0.06)]"
+              >
+                <span
+                  className="flex flex-shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-emerald-400 to-cyan-500"
+                  style={{ width: 20, height: 20 }}
+                >
+                  <span className="text-[9px] font-semibold text-white">
+                    {(username ?? "A")[0]?.toUpperCase()}
+                  </span>
+                </span>
+                <span className="flex min-w-0 flex-1 flex-col text-left">
+                  <span className="truncate text-[13px] font-medium text-[#ededed]">{username ?? "admin"}</span>
+                  <span className="truncate text-[11px] text-[#555]">Signed in</span>
+                </span>
+              </button>
+            ) : verified && email ? (
               <button
                 onClick={() => setShowUserMenu((v) => !v)}
                 className="relative flex w-full cursor-pointer items-center gap-2 rounded-md bg-transparent px-2.5 py-2 transition-colors hover:bg-[rgba(255,255,255,0.06)]"
@@ -349,7 +412,21 @@ export default function Sidebar({
               </div>
             )}
 
-            {showUserMenu && verified && email && (
+            {showUserMenu && web && (
+              <div className="absolute bottom-full left-2 right-2 z-50 mb-1 overflow-hidden rounded-lg border border-[#333] bg-black shadow-xl">
+                <button
+                  onClick={() => {
+                    setShowUserMenu(false);
+                    onForget();
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-2 text-[13px] text-[#888] transition-colors hover:bg-[rgba(255,255,255,0.06)] hover:text-red-400"
+                >
+                  <LogOut className="h-4 w-4" />
+                  Sign out
+                </button>
+              </div>
+            )}
+            {showUserMenu && !web && verified && email && (
               <div className="absolute bottom-full left-2 right-2 z-50 mb-1 overflow-hidden rounded-lg border border-[#333] bg-black shadow-xl">
                 <div className="border-b border-[#333] px-3 py-2">
                   <p className="truncate text-[13px] font-medium text-white">Linked email</p>

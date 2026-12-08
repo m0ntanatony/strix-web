@@ -255,6 +255,23 @@ def _resolve_api_spec(target: str, details: dict[str, Any]) -> None:
     details["base_urls"] = base_urls
 
 
+def _requested_run_name() -> str | None:
+    """A run name chosen by the launcher (``strix web``) via ``STRIX_RUN_NAME``.
+
+    Only a plain directory name is honored, and never one that already holds a
+    run, so the override cannot escape ``strix_runs`` or clobber a prior run.
+    """
+    import os
+    import re
+
+    name = os.environ.get("STRIX_RUN_NAME", "").strip()
+    if not name or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", name):
+        return None
+    if run_dir_for(name).exists():
+        return None
+    return name
+
+
 def prepare_run(args: argparse.Namespace) -> None:
     """Resolve the run name, clone repos, compute diff-scope, and persist state.
 
@@ -262,7 +279,7 @@ def prepare_run(args: argparse.Namespace) -> None:
     user has supplied a target via ``/target``). Mutates *args* in place and
     raises :class:`ValueError` on any preparation failure.
     """
-    args.run_name = args.resume or generate_run_name(args.targets_info)
+    args.run_name = args.resume or _requested_run_name() or generate_run_name(args.targets_info)
 
     if args.resume:
         return

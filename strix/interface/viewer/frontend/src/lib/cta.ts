@@ -19,7 +19,14 @@ export function ctaUrl(base: string, slug: string): string {
 // if the user has telemetry enabled; it never blocks navigation. Undefined
 // props are dropped so we only send what is set. NEVER pass PII here (no email,
 // code, or report content) - the props are limited to anonymous metadata.
+// The self-hosted web UI never forwards viewer telemetry.
+let trackingEnabled = true;
+export function setTrackingEnabled(enabled: boolean): void {
+  trackingEnabled = enabled;
+}
+
 export function track(event: string, props: Record<string, string | undefined> = {}): void {
+  if (!trackingEnabled) return;
   try {
     const body: Record<string, string> = { event };
     for (const [key, value] of Object.entries(props)) {

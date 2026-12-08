@@ -1,0 +1,50 @@
+# Strix web UI (`strix web`): a long-running, password-protected console that
+# launches and controls headless scans. Build from the repository root:
+#
+#   docker build -f deploy/web/Dockerfile -t strix-web .
+#
+# Scans start sandbox containers through the host Docker daemon, so the
+# container needs the Docker socket, host networking and the data directory
+# mounted at the same absolute path as on the host (see docker-compose.yml).
+
+# --- 1. build the SPA bundle -------------------------------------------------
+FROM node:22-bookworm-slim AS ui
+WORKDIR /ui
+COPY strix/interface/viewer/frontend/package.json strix/interface/viewer/frontend/package-lock.json strix/interface/viewer/frontend/.npmrc ./frontend/
+RUN cd frontend && npm ci --no-audit --no-fund
+COPY strix/interface/viewer/frontend ./frontend
+RUN mkdir -p static && cd frontend && npm run build -- --outDir /ui/static --emptyOutDir
+
+# --- 2. runtime --------------------------------------------------------------
+FROM python:3.12-slim-bookworm
+
+# git clones repository targets; tini reaps the scan processes and forwards
+# signals so a container stop interrupts scans cleanly.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends git ca-certificates tini \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+# Strix checks for and pulls sandbox images with the docker CLI; it talks to the
+# host daemon through the mounted socket.
+COPY --from=docker:27-cli /usr/local/bin/docker /usr/local/bin/docker
+
+WORKDIR /app
+ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PROJECT_ENVIRONMENT=/app/.venv
+COPY pyproject.toml uv.lock README.md LICENSE ./
+RUN uv sync --frozen --no-dev --no-install-project
+COPY strix ./strix
+COPY scripts ./scripts
+# Editable install: skips the Go TUI build hook (the web UI runs scans headless).
+RUN uv sync --frozen --no-dev
+COPY --from=ui /ui/static ./strix/interface/viewer/static
+
+ENV PATH=/app/.venv/bin:$PATH \
+    PYTHONUNBUFFERED=1 \
+    STRIX_WEB_HOST=0.0.0.0 \
+    STRIX_WEB_PORT=8420 \
+    STRIX_NO_UPDATE_CHECK=1
+
+EXPOSE 8420
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["strix", "web"]

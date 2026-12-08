@@ -113,8 +113,25 @@ export interface LoadedRun {
   transcript: Transcript;
 }
 
+// The run the UI is looking at, for calls (like steering) made deep inside
+// components that do not otherwise know it. Set by App on every run switch.
+let currentRunName: string | null = null;
+export function setCurrentRunName(name: string | null): void {
+  currentRunName = name;
+}
+
+/** Fired when the web UI session has expired so the app can show the login. */
+export const SESSION_EXPIRED_EVENT = "strix:session-expired";
+
+function noteUnauthorized(res: Response): void {
+  if (res.status === 401) {
+    window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT));
+  }
+}
+
 async function getJson(path: string): Promise<unknown> {
   const res = await fetch(path, { cache: "no-store" });
+  noteUnauthorized(res);
   if (!res.ok) throw new Error(`${path} responded ${res.status}`);
   return res.json();
 }
@@ -186,6 +203,12 @@ export interface RunSeverityCounts {
 
 export interface RunListEntry {
   name: string;
+  /** Web UI only: a process for this run is alive. */
+  active?: boolean;
+  /** Web UI only: the run stopped before completing and can be resumed. */
+  resumable?: boolean;
+  /** Web UI only: display title given at launch (e.g. the program name). */
+  title?: string | null;
   target: string | null;
   scan_mode: string | null;
   status: string | null;
@@ -195,10 +218,23 @@ export interface RunListEntry {
   severity_counts: RunSeverityCounts;
 }
 
+export interface PendingJob {
+  title?: string | null;
+  name: string;
+  target: string | null;
+  scan_mode: string | null;
+  state: string | null;
+  active: boolean;
+  exit_code: number | null;
+  started_at: string | null;
+}
+
 export interface RunsPayload {
   locked: boolean;
   count: number;
   runs: RunListEntry[];
+  /** Web UI only: launched scans that have not written run.json (yet). */
+  pending?: PendingJob[];
 }
 
 export interface AuthStatus {
@@ -224,6 +260,7 @@ async function postJson(
     body: JSON.stringify(body),
     cache: "no-store",
   });
+  if (!path.startsWith("/api/web/")) noteUnauthorized(res);
   let data: Record<string, unknown> = {};
   try {
     const parsed = await res.json();
@@ -240,11 +277,13 @@ export async function fetchRuns(): Promise<RunsPayload> {
     locked: obj?.locked ?? true,
     count: typeof obj?.count === "number" ? obj.count : 0,
     runs: Array.isArray(obj?.runs) ? (obj.runs as RunListEntry[]) : [],
+    pending: Array.isArray(obj?.pending) ? (obj.pending as PendingJob[]) : [],
   };
 }
 
 export interface Capabilities {
   can_steer: boolean;
+  mode?: "viewer" | "web";
 }
 
 export type SteerResult = { ok: true } | { ok: false; error: string };
@@ -252,7 +291,7 @@ export type SteerResult = { ok: true } | { ok: false; error: string };
 /** GET /api/capabilities. can_steer is true only inside a live in-TUI scan. */
 export async function fetchCapabilities(): Promise<Capabilities> {
   const obj = (await getJson("/api/capabilities")) as Partial<Capabilities>;
-  return { can_steer: obj?.can_steer === true };
+  return { can_steer: obj?.can_steer === true, mode: obj?.mode === "web" ? "web" : "viewer" };
 }
 
 /** POST /api/agents/steer. Sends a steering instruction to a running agent. */
@@ -260,6 +299,8 @@ export async function steerAgent(agentId: string, message: string): Promise<Stee
   const { ok, data } = await postJson("/api/agents/steer", {
     agent_id: agentId,
     message,
+    // The web UI serves many runs; the single-run viewer ignores this.
+    ...(currentRunName ? { run: currentRunName } : {}),
   });
   if (ok && data.ok === true) return { ok: true };
   return { ok: false, error: String(data.error ?? "unavailable") };
@@ -313,4 +354,253 @@ export async function sendReport(runName?: string | null): Promise<SendReportRes
     };
   }
   return { ok: false, error: String(data.error ?? "unavailable") };
+}
+
+// ---------------------------------------------------------------------------
+// Web UI (`strix web`): session, scan lifecycle, settings, downloads.
+// These endpoints exist only on the persistent web server, never on the
+// single-run viewer that `strix view` starts.
+// ---------------------------------------------------------------------------
+
+export interface WebSession {
+  /** false when the server is the single-run viewer (no web endpoints). */
+  web: boolean;
+  authenticated: boolean;
+  username: string | null;
+}
+
+export async function fetchWebSession(): Promise<WebSession> {
+  try {
+    const res = await fetch("/api/web/session", { cache: "no-store" });
+    if (!res.ok) return { web: false, authenticated: false, username: null };
+    const data = (await res.json()) as Partial<WebSession>;
+    return {
+      web: true,
+      authenticated: data.authenticated === true,
+      username: typeof data.username === "string" ? data.username : null,
+    };
+  } catch {
+    return { web: false, authenticated: false, username: null };
+  }
+}
+
+export type ActionResult = { ok: true; data: Record<string, unknown> } | { ok: false; error: string };
+
+function toResult(res: { ok: boolean; data: Record<string, unknown> }, fallback: string): ActionResult {
+  if (res.ok && res.data.ok !== false) return { ok: true, data: res.data };
+  return { ok: false, error: String(res.data.error ?? fallback) };
+}
+
+export async function login(username: string, password: string): Promise<ActionResult> {
+  return toResult(await postJson("/api/web/login", { username, password }), "invalid_credentials");
+}
+
+export async function logout(): Promise<void> {
+  await postJson("/api/web/logout", {});
+}
+
+export interface LaunchParams {
+  targets: string[];
+  scan_mode: "quick" | "standard" | "deep";
+  instruction?: string;
+  max_budget_usd?: number | null;
+  max_turns?: number | null;
+  scope_mode?: "auto" | "diff" | "full";
+  diff_base?: string | null;
+  skills?: string[];
+  run_name?: string | null;
+  title?: string | null;
+  mcp_servers?: string[];
+}
+
+export async function launchScan(params: LaunchParams): Promise<ActionResult> {
+  return toResult(await postJson("/api/scans", params as unknown as Record<string, unknown>), "launch_failed");
+}
+
+export async function stopScan(run: string): Promise<ActionResult> {
+  return toResult(await postJson("/api/scans/stop", { run }), "stop_failed");
+}
+
+export async function resumeScan(run: string, maxBudgetUsd?: number | null): Promise<ActionResult> {
+  return toResult(
+    await postJson("/api/scans/resume", { run, ...(maxBudgetUsd ? { max_budget_usd: maxBudgetUsd } : {}) }),
+    "resume_failed"
+  );
+}
+
+export async function deleteScan(run: string): Promise<ActionResult> {
+  return toResult(await postJson("/api/scans/delete", { run }), "delete_failed");
+}
+
+export async function stopAgent(run: string | null, agentId: string): Promise<ActionResult> {
+  return toResult(await postJson("/api/agents/stop", { run, agent_id: agentId }), "stop_failed");
+}
+
+export interface JobStatus {
+  state: string | null;
+  active: boolean;
+  exit_code: number | null;
+  started_at: string | null;
+  ended_at: string | null;
+  request: Record<string, unknown> | null;
+  has_log: boolean;
+}
+
+export async function fetchScanLog(run: string): Promise<{ log: string; job: JobStatus | null }> {
+  const obj = (await getJson("/api/scans/log?run=" + encodeURIComponent(run))) as {
+    log?: string;
+    job?: JobStatus | null;
+  };
+  return { log: obj.log ?? "", job: obj.job ?? null };
+}
+
+export interface SettingField {
+  key: string;
+  group: string;
+  group_label: string;
+  field: string;
+  kind: "text" | "number" | "bool" | "choice" | "json" | "list";
+  choices: string[] | null;
+  secret: boolean;
+  default: unknown;
+  description: string | null;
+  essential: boolean;
+  is_set: boolean;
+  value: unknown;
+  env_override: boolean;
+}
+
+export async function fetchSettings(): Promise<{ path: string; fields: SettingField[] }> {
+  return (await getJson("/api/settings")) as { path: string; fields: SettingField[] };
+}
+
+export async function saveSettings(
+  values: Record<string, unknown>
+): Promise<{ ok: boolean; errors: Record<string, string> }> {
+  const { data } = await postJson("/api/settings", { values });
+  return {
+    ok: data.ok === true,
+    errors: (data.errors as Record<string, string> | undefined) ?? {},
+  };
+}
+
+export type DownloadFormat = "pdf" | "md" | "json" | "sarif";
+
+export function downloadUrl(run: string | null, format: DownloadFormat): string {
+  const params = new URLSearchParams({ format });
+  if (run) params.set("run", run);
+  return "/api/report/download?" + params.toString();
+}
+
+/** The `web` block the web server adds to GET /api/run. */
+export interface RunWebInfo {
+  active: boolean;
+  controllable: boolean;
+  finished: boolean;
+  stale: boolean;
+  status: string | null;
+  resumable: boolean;
+  job: JobStatus | null;
+}
+
+export function runWebInfo(raw: Record<string, unknown> | undefined | null): RunWebInfo | null {
+  const web = raw?.web;
+  if (!web || typeof web !== "object") return null;
+  return web as RunWebInfo;
+}
+
+// -- scope import ---------------------------------------------------------------
+
+export type AssetKind =
+  | "url" | "domain" | "wildcard" | "ip" | "cidr" | "repository" | "api" | "mobile" | "other";
+
+export interface ScopeAsset {
+  asset: string;
+  kind: AssetKind;
+  note: string | null;
+  /** Value passed to strix --target (wildcards become their base domain). */
+  target: string;
+  /** Strix can start from this asset as a target. */
+  scannable: boolean;
+  selected: boolean;
+}
+
+export interface ParsedScope {
+  program_name: string | null;
+  in_scope: ScopeAsset[];
+  out_of_scope: { asset: string; note: string | null }[];
+  rules: string[];
+  focus: string[];
+  method: "llm" | "heuristic";
+  warning: string | null;
+  instructions: string;
+}
+
+export async function parseScope(text: string): Promise<{ ok: true; scope: ParsedScope } | { ok: false; error: string }> {
+  const { ok, data } = await postJson("/api/scope/parse", { text });
+  if (ok) return { ok: true, scope: data as unknown as ParsedScope };
+  return { ok: false, error: String(data.error ?? "Could not parse the scope.") };
+}
+
+export async function scopeInstructions(scope: ParsedScope): Promise<string | null> {
+  const { ok, data } = await postJson("/api/scope/instructions", { scope: scope as unknown as Record<string, unknown> });
+  return ok ? String(data.instructions ?? "") : null;
+}
+
+// -- MCP servers ----------------------------------------------------------------
+
+export interface McpServer {
+  name: string;
+  transport?: "http" | "stdio";
+  url?: string;
+  auth?: { kind: "bearer"; token: string };
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  allowed_tools?: string[] | null;
+  notes?: string;
+  [key: string]: unknown;
+}
+
+export async function fetchMcp(): Promise<{ path: string; servers: McpServer[]; keep_secret: string }> {
+  return (await getJson("/api/mcp")) as { path: string; servers: McpServer[]; keep_secret: string };
+}
+
+export async function saveMcp(servers: McpServer[]): Promise<{ ok: boolean; errors: Record<string, string> }> {
+  const { data } = await postJson("/api/mcp", { servers });
+  return { ok: data.ok === true, errors: (data.errors as Record<string, string> | undefined) ?? {} };
+}
+
+// -- skills -----------------------------------------------------------------------
+
+export interface SkillInfo {
+  name: string;
+  id: string;
+  description: string;
+  custom: boolean;
+}
+
+export interface SkillGroup {
+  category: string;
+  skills: SkillInfo[];
+}
+
+export async function fetchSkills(): Promise<{ directory: string; groups: SkillGroup[] }> {
+  return (await getJson("/api/skills")) as { directory: string; groups: SkillGroup[] };
+}
+
+export async function fetchSkillContent(id: string): Promise<{ id: string; custom: boolean; content: string }> {
+  return (await getJson("/api/skills/content?id=" + encodeURIComponent(id))) as {
+    id: string;
+    custom: boolean;
+    content: string;
+  };
+}
+
+export async function saveSkill(category: string, name: string, content: string): Promise<ActionResult> {
+  return toResult(await postJson("/api/skills/save", { category, name, content }), "save_failed");
+}
+
+export async function deleteSkill(id: string): Promise<ActionResult> {
+  return toResult(await postJson("/api/skills/delete", { id }), "delete_failed");
 }

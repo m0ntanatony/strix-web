@@ -217,6 +217,23 @@ async def run_cli(args: Any) -> None:  # noqa: PLR0915
     def _note_startup_phase(phase: str) -> None:
         startup_phase[:] = [phase]
 
+    control_server = None
+    from strix.interface.web.control import ScanControlServer, control_requested
+
+    if control_requested():
+        # Launched by ``strix web``: expose a loopback control channel so the
+        # web UI can steer agents, settle approvals and stop agents.
+        try:
+            import asyncio
+
+            control_server = ScanControlServer(
+                report_state.get_run_dir(), coordinator, asyncio.get_running_loop()
+            )
+            control_server.start()
+        except Exception:
+            logger.exception("could not start the web control channel")
+            control_server = None
+
     try:
         console.print()
 
@@ -269,6 +286,8 @@ async def run_cli(args: Any) -> None:  # noqa: PLR0915
             finally:
                 stop_updates.set()
                 update_thread.join(timeout=1)
+                if control_server is not None:
+                    control_server.stop()
                 with contextlib.suppress(Exception):
                     await session_manager.cleanup(args.run_name)
 

@@ -1,0 +1,626 @@
+"""Persistent, password-protected web UI for Strix (``strix web``).
+
+Builds on the local viewer: the same SPA bundle and the same run readers, but
+served by a long-running process that
+
+- keeps every run under ``<data>/strix_runs`` browsable (no email gate),
+- launches, stops, resumes and deletes headless scans (see ``jobs``),
+- steers agents and settles action approvals of web-launched scans through
+  each scan's loopback control channel (see ``control``),
+- edits the Strix configuration (see ``settings_store``),
+- downloads reports (PDF, Markdown, JSON, SARIF) directly.
+
+Like the viewer it uses only the standard library HTTP server: the workload is
+small JSON reads and file streaming, polled by a handful of browsers.
+
+Security model: one operator password. Every ``/api`` endpoint except the
+login handshake requires a signed session cookie (HttpOnly, SameSite=Strict).
+State-changing requests must be JSON and, when the browser sends an Origin,
+must be same-origin. Put a TLS-terminating reverse proxy in front before
+exposing it beyond a trusted network.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import mimetypes
+import threading
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import TYPE_CHECKING, Any
+from urllib.parse import parse_qs, quote, unquote, urlsplit
+
+from strix.core.paths import run_record_path
+from strix.interface.viewer.server import bundle_dir, run_list_entry
+from strix.interface.viewer.transcript import (
+    build_run_state,
+    read_report_markdown,
+    read_run_summary,
+    read_vulnerabilities,
+)
+from strix.interface.web import extensions, settings_store
+from strix.interface.web.auth import SESSION_COOKIE, SESSION_TTL_SECONDS, WebAuth
+from strix.interface.web.control import ControlUnavailableError, call_control, read_control
+from strix.interface.web.jobs import JobManager, LaunchError, LaunchRequest, valid_run_name
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
+logger = logging.getLogger(__name__)
+
+_TERMINAL = {"completed", "stopped", "failed", "interrupted"}
+_MAX_BODY_BYTES = 1024 * 1024
+_STEER_MESSAGE_MAX = 4000
+
+_DOWNLOADS: dict[str, tuple[str, str]] = {
+    # format -> (file in run dir, content type)
+    "md": ("penetration_test_report.md", "text/markdown; charset=utf-8"),
+    "json": ("vulnerabilities.json", "application/json"),
+    "sarif": ("findings.sarif", "application/sarif+json"),
+}
+
+
+class WebState:
+    def __init__(
+        self,
+        *,
+        data_dir: Path,
+        auth: WebAuth,
+        jobs: JobManager,
+        secure_cookies: bool = False,
+        trust_proxy: bool = False,
+    ) -> None:
+        self.data_dir = data_dir
+        self.runs_dir = jobs.runs_dir
+        self.assets_dir = bundle_dir()
+        self.auth = auth
+        self.jobs = jobs
+        self.secure_cookies = secure_cookies
+        self.trust_proxy = trust_proxy
+        # Custom skills edited in the UI are visible to this process (for the
+        # catalogue) and inherited by every scan it launches.
+        extensions.register_custom_skills_dir(data_dir)
+
+    # -- run helpers -----------------------------------------------------------
+
+    def run_dirs(self) -> list[Path]:
+        if not self.runs_dir.is_dir():
+            return []
+        dirs = [d for d in self.runs_dir.iterdir() if run_record_path(d).is_file()]
+        dirs.sort(key=lambda d: run_record_path(d).stat().st_mtime, reverse=True)
+        return dirs
+
+    def resolve_run(self, name: str | None) -> Path | None:
+        if not name:
+            dirs = self.run_dirs()
+            return dirs[0] if dirs else None
+        if not valid_run_name(name):
+            return None
+        candidate = (self.runs_dir / name).resolve()
+        if candidate.parent != self.runs_dir.resolve() or not run_record_path(candidate).is_file():
+            return None
+        return candidate
+
+    def run_activity(self, run_dir: Path, record: dict[str, Any]) -> dict[str, Any]:
+        """Liveness as the web server sees it, independent of run.json."""
+        name = run_dir.name
+        job = self.jobs.job_status(name)
+        controllable = read_control(run_dir) is not None
+        active = controllable or (job is not None and job["active"])
+        status = record.get("status")
+        finished = bool(record.get("finished"))
+        stale = False
+        if not finished and job is not None and not active:
+            # A web-launched scan whose process is gone (crash, server or
+            # container restart) never writes a terminal status: stop polling.
+            finished, stale = True, True
+        return {
+            "active": active,
+            "controllable": controllable and not finished,
+            "finished": finished,
+            "stale": stale,
+            "status": status if not stale else (status if status in _TERMINAL else "interrupted"),
+            "job": job,
+            "resumable": finished and status != "completed" and not active,
+        }
+
+    def summary_payload(self, run_dir: Path) -> dict[str, Any]:
+        record = read_run_summary(run_dir)
+        activity = self.run_activity(run_dir, record)
+        record["finished"] = activity["finished"]
+        record["status"] = activity["status"]
+        record["web"] = activity
+        return record
+
+    def runs_payload(self) -> dict[str, Any]:
+        runs = []
+        for run_dir in self.run_dirs():
+            entry = run_list_entry(run_dir)
+            activity = self.run_activity(run_dir, read_run_summary(run_dir))
+            request = (activity["job"] or {}).get("request") or {}
+            entry.update(
+                title=request.get("title"),
+                finished=activity["finished"],
+                status=activity["status"],
+                active=activity["active"],
+                resumable=activity["resumable"],
+            )
+            runs.append(entry)
+        return {
+            "locked": False,
+            "count": len(runs),
+            "runs": runs,
+            "pending": self.jobs.pending_jobs(),
+        }
+
+
+def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
+    class WebHandler(BaseHTTPRequestHandler):
+        server_version = "StrixWeb/1.0"
+
+        # -- plumbing ------------------------------------------------------------
+
+        def end_headers(self) -> None:
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; "
+                "script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; "
+                "form-action 'self'",
+            )
+            super().end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            logger.debug("web %s - %s", self.client_ip(), format % args)
+
+        def client_ip(self) -> str:
+            if state.trust_proxy:
+                forwarded = self.headers.get("X-Forwarded-For", "")
+                if forwarded:
+                    return forwarded.split(",")[0].strip()
+            return str(self.client_address[0])
+
+        def _send_json(
+            self, status: HTTPStatus, payload: Any, headers: dict[str, str] | None = None
+        ) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            for key, value in (headers or {}).items():
+                self.send_header(key, value)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_bytes(self, data: bytes, content_type: str, filename: str | None = None) -> None:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            if filename:
+                self.send_header(
+                    "Content-Disposition", f"attachment; filename*=UTF-8''{quote(filename)}"
+                )
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _read_body(self) -> dict[str, Any] | None:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length > _MAX_BODY_BYTES:
+                return None
+            raw = self.rfile.read(length) if length else b""
+            try:
+                body = json.loads(raw or b"{}")
+            except json.JSONDecodeError:
+                return None
+            return body if isinstance(body, dict) else None
+
+        def _cookies(self) -> dict[str, str]:
+            jar: dict[str, str] = {}
+            for chunk in (self.headers.get("Cookie") or "").split(";"):
+                name, sep, value = chunk.strip().partition("=")
+                if sep:
+                    jar[name] = value
+            return jar
+
+        def _authenticated(self) -> bool:
+            cookie = self._cookies().get(SESSION_COOKIE, "")
+            return bool(cookie) and state.auth.session_valid(cookie)
+
+        def _secure(self) -> bool:
+            if state.secure_cookies:
+                return True
+            return state.trust_proxy and self.headers.get("X-Forwarded-Proto", "") == "https"
+
+        def _cookie_header(self, value: str, max_age: int) -> str:
+            parts = [
+                f"{SESSION_COOKIE}={value}",
+                "Path=/",
+                "HttpOnly",
+                "SameSite=Strict",
+                f"Max-Age={max_age}",
+            ]
+            if self._secure():
+                parts.append("Secure")
+            return "; ".join(parts)
+
+        def _same_origin(self) -> bool:
+            """Reject cross-site writes. JSON-only bodies already force a CORS preflight."""
+            content_type = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if content_type != "application/json":
+                return False
+            origin = self.headers.get("Origin")
+            if not origin:
+                return True
+            host = self.headers.get("X-Forwarded-Host") if state.trust_proxy else None
+            host = host or self.headers.get("Host") or ""
+            return urlsplit(origin).netloc.lower() == host.split(",")[0].strip().lower()
+
+        def _query_run(self, query: dict[str, list[str]]) -> str | None:
+            values = query.get("run")
+            return values[0] if values else None
+
+        # -- dispatch --------------------------------------------------------------
+
+        def do_GET(self) -> None:
+            parts = urlsplit(self.path)
+            try:
+                if parts.path.startswith("/api/"):
+                    self._get_api(parts.path, parse_qs(parts.query))
+                else:
+                    self._static(parts.path)
+            except BrokenPipeError:
+                logger.debug("web client disconnected during %s", parts.path)
+            except Exception:
+                logger.exception("web GET failed: %s", parts.path)
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "internal error"})
+
+        def do_POST(self) -> None:
+            path = urlsplit(self.path).path
+            try:
+                self._post_api(path)
+            except BrokenPipeError:
+                logger.debug("web client disconnected during POST %s", path)
+            except Exception:
+                logger.exception("web POST failed: %s", path)
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "internal error"})
+
+        # -- GET -------------------------------------------------------------------
+
+        def _get_api(self, path: str, query: dict[str, list[str]]) -> None:  # noqa: PLR0912
+            if path == "/api/web/session":
+                authed = self._authenticated()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"authenticated": authed, "username": state.auth.username if authed else None},
+                )
+                return
+            if not self._authenticated():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "login_required"})
+                return
+
+            if path == "/api/capabilities":
+                self._send_json(HTTPStatus.OK, {"can_steer": True, "mode": "web"})
+            elif path == "/api/auth/status":
+                # The email gate does not apply to the self-hosted web UI.
+                self._send_json(HTTPStatus.OK, {"verified": True, "email": None})
+            elif path == "/api/runs":
+                self._send_json(HTTPStatus.OK, state.runs_payload())
+            elif path == "/api/settings":
+                self._send_json(HTTPStatus.OK, settings_store.describe())
+            elif path == "/api/mcp":
+                self._send_json(HTTPStatus.OK, extensions.describe_mcp())
+            elif path == "/api/skills":
+                self._send_json(HTTPStatus.OK, extensions.list_skills(state.data_dir))
+            elif path == "/api/skills/content":
+                try:
+                    payload = extensions.read_skill(state.data_dir, (query.get("id") or [""])[0])
+                except extensions.SkillError as exc:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, payload)
+            elif path == "/api/scans/log":
+                name = self._query_run(query) or ""
+                if not valid_run_name(name):
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown run"})
+                    return
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"log": state.jobs.read_log(name), "job": state.jobs.job_status(name)},
+                )
+            elif path in {"/api/run", "/api/vulnerabilities", "/api/report", "/api/transcript",
+                          "/api/approvals", "/api/report/download"}:  # fmt: skip
+                self._get_run_scoped(path, query)
+            else:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown endpoint"})
+
+        def _get_run_scoped(self, path: str, query: dict[str, list[str]]) -> None:
+            run_dir = state.resolve_run(self._query_run(query))
+            if run_dir is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown run"})
+                return
+            if path == "/api/run":
+                self._send_json(HTTPStatus.OK, state.summary_payload(run_dir))
+            elif path == "/api/vulnerabilities":
+                self._send_json(HTTPStatus.OK, read_vulnerabilities(run_dir))
+            elif path == "/api/report":
+                self._send_json(HTTPStatus.OK, {"markdown": read_report_markdown(run_dir)})
+            elif path == "/api/transcript":
+                self._send_json(HTTPStatus.OK, build_run_state(run_dir))
+            elif path == "/api/approvals":
+                try:
+                    payload = call_control(run_dir, "/approvals", timeout=6)
+                except ControlUnavailableError:
+                    payload = {}
+                self._send_json(HTTPStatus.OK, {"pending": [], "can_decide": False, **payload})
+            else:
+                self._download(run_dir, (query.get("format") or ["pdf"])[0])
+
+        def _download(self, run_dir: Path, fmt: str) -> None:
+            name = run_dir.name
+            if fmt == "pdf":
+                from strix.interface.viewer.report_pdf import generate_report_pdf
+
+                self._send_bytes(
+                    generate_report_pdf(run_dir), "application/pdf", f"strix-report-{name}.pdf"
+                )
+                return
+            spec = _DOWNLOADS.get(fmt)
+            if spec is None:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "unknown format"})
+                return
+            filename, content_type = spec
+            path = run_dir / filename
+            if not path.is_file():
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not available for this run"})
+                return
+            self._send_bytes(path.read_bytes(), content_type, f"{name}-{filename}")
+
+        # -- POST ------------------------------------------------------------------
+
+        def _post_api(self, path: str) -> None:  # noqa: PLR0911, PLR0912, PLR0915
+            if not self._same_origin():
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "cross_origin"})
+                return
+            body = self._read_body()
+            if body is None:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_body"})
+                return
+
+            if path == "/api/web/login":
+                self._login(body)
+                return
+            if path == "/api/web/logout":
+                self._send_json(
+                    HTTPStatus.OK, {"ok": True}, {"Set-Cookie": self._cookie_header("", 0)}
+                )
+                return
+            if not self._authenticated():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "login_required"})
+                return
+
+            if path in {"/api/event", "/api/feedback"}:
+                # Viewer telemetry and the cloud feedback relay are not used here.
+                self._send_json(HTTPStatus.OK, {"ok": True})
+            elif path == "/api/settings":
+                values = body.get("values")
+                if not isinstance(values, dict):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "values must be an object"})
+                    return
+                result = settings_store.update(values)
+                self._send_json(HTTPStatus.OK if result["ok"] else HTTPStatus.BAD_REQUEST, result)
+            elif path == "/api/mcp":
+                result = extensions.save_mcp(body.get("servers"))
+                self._send_json(HTTPStatus.OK if result["ok"] else HTTPStatus.BAD_REQUEST, result)
+            elif path in {"/api/skills/save", "/api/skills/delete"}:
+                self._skill_action(path, body)
+            elif path == "/api/scope/parse":
+                text = body.get("text")
+                if not isinstance(text, str) or not text.strip():
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST, {"error": "Paste the program scope first."}
+                    )
+                    return
+                from strix.interface.web.scope import parse_scope
+
+                self._send_json(HTTPStatus.OK, parse_scope(text))
+            elif path == "/api/scope/instructions":
+                from strix.interface.web.scope import build_instructions, normalize
+
+                parsed = body.get("scope")
+                if not isinstance(parsed, dict):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "scope must be an object"})
+                    return
+                selected = {
+                    str(e.get("asset")): bool(e.get("selected", True))
+                    for e in parsed.get("in_scope") or []
+                    if isinstance(e, dict)
+                }
+                normalized = normalize(parsed)
+                for entry in normalized["in_scope"]:
+                    wanted = selected.get(entry["asset"], entry["selected"])
+                    entry["selected"] = wanted and entry["scannable"]
+                self._send_json(HTTPStatus.OK, {"instructions": build_instructions(normalized)})
+            elif path == "/api/scans":
+                try:
+                    name = state.jobs.launch(LaunchRequest.from_payload(body))
+                except LaunchError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, {"ok": True, "run": name})
+            elif path in {"/api/scans/stop", "/api/scans/resume", "/api/scans/delete"}:
+                self._scan_action(path.rsplit("/", 1)[1], body)
+            elif path in {"/api/agents/steer", "/api/agents/stop", "/api/approvals/decide"}:
+                self._control_action(path, body)
+            else:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown endpoint"})
+
+        def _skill_action(self, path: str, body: dict[str, Any]) -> None:
+            try:
+                if path.endswith("/save"):
+                    skill_id = extensions.write_skill(
+                        state.data_dir,
+                        str(body.get("category") or ""),
+                        str(body.get("name") or ""),
+                        str(body.get("content") or ""),
+                    )
+                    self._send_json(HTTPStatus.OK, {"ok": True, "id": skill_id})
+                elif extensions.delete_skill(state.data_dir, str(body.get("id") or "")):
+                    self._send_json(HTTPStatus.OK, {"ok": True})
+                else:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not a custom skill."})
+            except extensions.SkillError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+
+        def _login(self, body: dict[str, Any]) -> None:
+            client = self.client_ip()
+            if state.auth.throttled(client):
+                self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": "too_many_attempts"})
+                return
+            username = str(body.get("username") or "")
+            password = str(body.get("password") or "")
+            if not state.auth.check_credentials(username, password):
+                state.auth.record_failure(client)
+                logger.warning("web login failed from %s", client)
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "invalid_credentials"})
+                return
+            state.auth.clear_failures(client)
+            cookie = state.auth.mint_session()
+            self._send_json(
+                HTTPStatus.OK,
+                {"ok": True, "username": state.auth.username},
+                {"Set-Cookie": self._cookie_header(cookie, SESSION_TTL_SECONDS)},
+            )
+
+        def _scan_action(self, action: str, body: dict[str, Any]) -> None:
+            name = str(body.get("run") or "")
+            if not valid_run_name(name):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid run"})
+                return
+            try:
+                if action == "stop":
+                    ok = state.jobs.stop(name)
+                    if not ok:
+                        self._send_json(HTTPStatus.CONFLICT, {"error": "This run is not active."})
+                        return
+                elif action == "resume":
+                    budget = body.get("max_budget_usd")
+                    state.jobs.resume(
+                        name, max_budget_usd=None if budget in (None, "") else float(str(budget))
+                    )
+                elif not state.jobs.delete(name):
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown run"})
+                    return
+            except LaunchError as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+                return
+            except (TypeError, ValueError):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid parameters"})
+                return
+            self._send_json(HTTPStatus.OK, {"ok": True})
+
+        def _control_action(self, path: str, body: dict[str, Any]) -> None:
+            run_dir = state.resolve_run(str(body.get("run") or "") or None)
+            if run_dir is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown run"})
+                return
+            agent_id = body.get("agent_id")
+            if path == "/api/agents/steer":
+                message = body.get("message")
+                if not isinstance(agent_id, str) or not agent_id.strip():
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_agent_id"})
+                    return
+                if (
+                    not isinstance(message, str)
+                    or not message.strip()
+                    or len(message) > _STEER_MESSAGE_MAX
+                ):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_message"})
+                    return
+                payload: dict[str, Any]
+                remote, payload = "/steer", {"agent_id": agent_id, "message": message}
+            elif path == "/api/agents/stop":
+                if not isinstance(agent_id, str) or not agent_id.strip():
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_agent_id"})
+                    return
+                remote, payload = "/agents/stop", {"agent_id": agent_id}
+            else:
+                approval_id, approved = body.get("approval_id"), body.get("approved")
+                if not isinstance(approval_id, str) or not isinstance(approved, bool):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_decision"})
+                    return
+                remote, payload = (
+                    "/approvals/decide",
+                    {"approval_id": approval_id, "approved": approved},
+                )
+            try:
+                result = call_control(run_dir, remote, payload)
+            except ControlUnavailableError:
+                self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "steering_unavailable"})
+                return
+            if result.get("ok") is True:
+                self._send_json(HTTPStatus.OK, {"ok": True})
+            elif path == "/api/approvals/decide":
+                self._send_json(
+                    HTTPStatus.CONFLICT,
+                    {"ok": False, "error": "approval_already_settled_or_unknown"},
+                )
+            else:
+                self._send_json(
+                    HTTPStatus.OK, {"ok": False, "error": result.get("error") or "not_delivered"}
+                )
+
+        # -- static ----------------------------------------------------------------
+
+        def _static(self, path: str) -> None:
+            target = self._resolve_asset(path) or state.assets_dir / "index.html"
+            if not target.is_file():
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                return
+            content = target.read_bytes()
+            content_type, _ = mimetypes.guess_type(str(target))
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", content_type or "application/octet-stream")
+            self.send_header("Content-Length", str(len(content)))
+            if target.name == "index.html":
+                self.send_header("Cache-Control", "no-store")
+            else:
+                self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+            self.end_headers()
+            self.wfile.write(content)
+
+        def _resolve_asset(self, path: str) -> Path | None:
+            rel = unquote(path).lstrip("/")
+            if not rel or rel.endswith("/"):
+                return None
+            root = state.assets_dir.resolve()
+            candidate = (root / rel).resolve()
+            if root != candidate and root not in candidate.parents:
+                return None
+            return candidate if candidate.is_file() else None
+
+    return WebHandler
+
+
+def create_server(state: WebState, host: str, port: int) -> ThreadingHTTPServer:
+    httpd = ThreadingHTTPServer((host, port), _make_handler(state))
+    httpd.daemon_threads = True
+    return httpd
+
+
+def serve_in_thread(
+    state: WebState, host: str = "127.0.0.1", port: int = 0
+) -> tuple[ThreadingHTTPServer, str]:
+    """Start the server on a background thread (used by tests)."""
+    httpd = create_server(state, host, port)
+    threading.Thread(target=httpd.serve_forever, name="strix-web", daemon=True).start()
+    return httpd, f"http://{host}:{httpd.server_address[1]}"
+
+
+__all__ = ["WebState", "create_server", "serve_in_thread"]

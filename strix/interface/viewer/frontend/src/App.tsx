@@ -10,6 +10,8 @@ import {
   ArrowUpRight,
   Building2,
   History,
+  Plus,
+  ScrollText,
 } from "lucide-react";
 import type { Vulnerability, VulnerabilitySeverity } from "@/types/issues";
 import { SEVERITY_COLORS } from "@/types/issues";
@@ -33,6 +35,10 @@ import {
   fetchVulnerabilities,
   forgetAuth,
   parseMcpConnectionStatus,
+  runWebInfo,
+  setCurrentRunName,
+  logout,
+  SESSION_EXPIRED_EVENT,
   type AuthStatus,
   type LoadedRun,
   type RunsPayload,
@@ -46,8 +52,26 @@ import { RunDetails } from "@/components/RunDetails";
 import { TrustToast } from "@/components/TrustToast";
 import FeedbackView from "@/components/FeedbackView";
 import { ProInlineCta } from "@/components/ProCta";
+import { useWebMode } from "@/lib/web-mode";
+import LaunchScanView from "@/components/web/LaunchScanView";
+import SettingsView from "@/components/web/SettingsView";
+import { RunControls, ScanLogView } from "@/components/web/RunControls";
+import WebSidebar from "@/components/web/WebSidebar";
 
-export type View = "overview" | "issues" | "agents" | "history" | "email" | "feedback";
+export type View =
+  | "overview"
+  | "issues"
+  | "agents"
+  | "history"
+  | "email"
+  | "feedback"
+  // Web UI (`strix web`) only:
+  | "launch"
+  | "settings"
+  | "log";
+
+/** Views that do not render the active run's data. */
+const STANDALONE_VIEWS: ReadonlySet<View> = new Set(["history", "email", "feedback", "launch", "settings", "log"]);
 
 const TRUST_BANNER =
   "Your findings stay on your machine. They're rendered here locally in your browser and never uploaded or stored by Strix.";
@@ -56,7 +80,10 @@ const SEVERITY_ORDER: VulnerabilitySeverity[] = ["critical", "high", "medium", "
 const POLL_MS = 500;
 
 export default function App() {
+  const { web, username } = useWebMode();
   const [activeRun, setActiveRun] = useState<string | null>(null);
+  // Bumped to restart run polling after a web action (resume) revives a run.
+  const [reloadKey, setReloadKey] = useState(0);
   const [run, setRun] = useState<LoadedRun | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -95,6 +122,14 @@ export default function App() {
         /* absence of steering is the safe default */
       });
   }, [refreshAuth, refreshRuns]);
+
+  // The web UI lists many runs whose state changes underneath it (scans start,
+  // finish, get stopped), so keep the run list fresh.
+  useEffect(() => {
+    if (!web) return;
+    const id = setInterval(() => void refreshRuns(), 3000);
+    return () => clearInterval(id);
+  }, [web, refreshRuns]);
 
   // Live polling, scoped to the active run. Re-runs when the active run changes
   // so switching to a past run (?run=<name>) reloads its data; a finished run
@@ -162,7 +197,15 @@ export default function App() {
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
-  }, [activeRun]);
+  }, [activeRun, reloadKey]);
+
+  // The run deep components (steering) act on. In the web UI "no explicit run"
+  // means the newest run, so fall back to the name of the run actually shown.
+  const shownRunName = activeRun ?? (typeof run?.raw.run_name === "string" ? run.raw.run_name : null);
+  useEffect(() => {
+    setCurrentRunName(shownRunName);
+  }, [shownRunName]);
+  const webInfo = useMemo(() => (web ? runWebInfo(run?.raw) : null), [web, run]);
 
   const counts = useMemo(
     () => (run ? severityCounts(run.vulnerabilities) : null),
@@ -203,6 +246,15 @@ export default function App() {
   useEffect(() => {
     initialViewAppliedRef.current = false;
   }, [activeRun]);
+
+  // A fresh web install has no runs: land on the new-scan form.
+  useEffect(() => {
+    if (!web || initialViewAppliedRef.current || activeRun || !runs) return;
+    if (runs.count === 0 && (runs.pending?.length ?? 0) === 0) {
+      initialViewAppliedRef.current = true;
+      setView("launch");
+    }
+  }, [web, runs, activeRun]);
 
   useEffect(() => {
     if (initialViewAppliedRef.current || !run) return;
@@ -256,14 +308,80 @@ export default function App() {
   }, [refreshAuth, refreshRuns]);
 
   const onForget = useCallback(async () => {
+    if (web) {
+      await logout();
+      window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT));
+      return;
+    }
     await forgetAuth();
     await refreshAuth();
     await refreshRuns();
-  }, [refreshAuth, refreshRuns]);
+  }, [web, refreshAuth, refreshRuns]);
+
+  const onLaunched = useCallback(
+    (name: string) => {
+      setActiveRun(name);
+      setSelectedId(null);
+      setRun(null);
+      setError(null);
+      initialViewAppliedRef.current = true;
+      setView("log");
+      void refreshRuns();
+    },
+    [refreshRuns]
+  );
+
+  // Web sidebar: open a scan like a conversation. Scans that are still starting
+  // have no run data yet, so they open on their process log.
+  const openRunFromList = useCallback(
+    (name: string) => {
+      const pending = runs?.pending?.some((p) => p.name === name) ?? false;
+      if (name !== shownRunName || activeRun !== name) selectRun(name);
+      setSelectedId(null);
+      userSetView(pending ? "log" : "overview");
+    },
+    [runs, shownRunName, activeRun, selectRun, userSetView]
+  );
+  const pendingTitle = runs?.pending?.find((p) => p.name === shownRunName)?.title ?? null;
+  const runListTitle = runs?.runs.find((r) => r.name === shownRunName)?.title ?? null;
+
+  const onRunChanged = useCallback(() => {
+    void refreshRuns();
+    setReloadKey((k) => k + 1);
+  }, [refreshRuns]);
+
+  const onRunDeleted = useCallback(() => {
+    setActiveRun(null);
+    setRun(null);
+    setError(null);
+    setSelectedId(null);
+    void refreshRuns();
+    setReloadKey((k) => k + 1);
+    userSetView("history");
+  }, [refreshRuns, userSetView]);
 
   return (
     <ActionApprovalsProvider key={activeRun ?? "current"} runName={activeRun} enabled={!!run && !run.finished} transcript={run?.transcript}>
     <div className="min-h-screen bg-black text-white flex">
+      {web ? (
+        <WebSidebar
+          runs={runs}
+          activeRun={view === "launch" || view === "settings" ? null : shownRunName}
+          newScanActive={view === "launch"}
+          settingsActive={view === "settings"}
+          username={username}
+          onSelectRun={openRunFromList}
+          onNewScan={() => {
+            setSelectedId(null);
+            userSetView("launch");
+          }}
+          onSettings={() => {
+            setSelectedId(null);
+            userSetView("settings");
+          }}
+          onLogout={() => void onForget()}
+        />
+      ) : (
       <Sidebar
         view={view}
         onSelectView={(v) => {
@@ -286,10 +404,11 @@ export default function App() {
         onOpenHistory={openHistory}
         onForget={() => void onForget()}
       />
+      )}
 
       <div className="flex-1 min-w-0">
         {/* Top bar */}
-        <div className="border-b border-[#222]">
+        <div className={web ? "border-b border-[#222] lg:hidden" : "border-b border-[#222]"}>
           <div className="max-w-[88rem] mx-auto px-3 sm:px-6 py-4 flex items-center gap-1.5">
             <a
               href={ctaUrl("https://app.strix.ai", "logo")}
@@ -302,7 +421,7 @@ export default function App() {
               <img src="./logo.png" alt="Strix" className="w-10 h-8 object-cover" />
               <div className="text-base text-white font-medium tracking-tight">Strix</div>
             </a>
-            {run && <LiveIndicator finished={run.finished} />}
+            {run && !STANDALONE_VIEWS.has(view) && <LiveIndicator finished={run.finished} />}
             <div className="ml-auto flex items-center gap-3">
               {verified && runs && !runs.locked && runs.runs.length > 0 && (
                 <RunSwitcher
@@ -312,26 +431,48 @@ export default function App() {
                   onSelect={selectRun}
                 />
               )}
-              <a
-                href={ctaUrl(SIGNUP_URL, "run_in_cloud")}
-                target="_blank"
-                rel="noopener noreferrer"
-                onClick={() => trackCta("run_in_cloud", "topbar")}
-                className="inline-flex items-center gap-1 rounded-lg bg-white px-3 py-1.5 text-xs font-semibold text-black transition-opacity hover:opacity-90"
-              >
-                Run in the cloud
-                <ArrowUpRight className="w-3 h-3" aria-hidden="true" />
-              </a>
+              {web ? (
+                <button
+                  onClick={() => {
+                    setSelectedId(null);
+                    userSetView("launch");
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg bg-white px-3 py-1.5 text-xs font-semibold text-black transition-opacity hover:opacity-90"
+                >
+                  <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                  New scan
+                </button>
+              ) : (
+                <a
+                  href={ctaUrl(SIGNUP_URL, "run_in_cloud")}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() => trackCta("run_in_cloud", "topbar")}
+                  className="inline-flex items-center gap-1 rounded-lg bg-white px-3 py-1.5 text-xs font-semibold text-black transition-opacity hover:opacity-90"
+                >
+                  Run in the cloud
+                  <ArrowUpRight className="w-3 h-3" aria-hidden="true" />
+                </a>
+              )}
             </div>
           </div>
         </div>
 
         <div className="max-w-[88rem] mx-auto px-3 sm:px-6 py-8 sm:py-12 space-y-6">
-          {error && !run && view !== "history" && view !== "email" && (
-            <div className="rounded-lg px-4 py-3 flex gap-3 items-start border border-red-500/30 bg-red-500/5">
-              <AlertCircle className="w-5 h-5 flex-shrink-0 mt-0.5 text-red-400" aria-hidden="true" />
-              <p className="text-sm text-red-300">{error}</p>
-            </div>
+          {error && !run && !STANDALONE_VIEWS.has(view) && (
+            web ? (
+              <WebNoRunData
+                activeRun={activeRun}
+                pending={!!activeRun && !!runs?.pending?.some((p) => p.name === activeRun)}
+                onOpenLog={() => userSetView("log")}
+                onLaunch={() => userSetView("launch")}
+              />
+            ) : (
+              <div className="rounded-lg px-4 py-3 flex gap-3 items-start border border-red-500/30 bg-red-500/5">
+                <AlertCircle className="w-5 h-5 flex-shrink-0 mt-0.5 text-red-400" aria-hidden="true" />
+                <p className="text-sm text-red-300">{error}</p>
+              </div>
+            )
           )}
 
           {/* Keyed wrapper: re-mounts on every view / finding / run change so the
@@ -340,7 +481,31 @@ export default function App() {
             key={`${activeRun ?? "launched"}:${view}:${selectedId ?? ""}`}
             className="animate-page-in space-y-6"
           >
-          {view === "email" ? (
+          {view === "launch" && web ? (
+            <LaunchScanView onLaunched={onLaunched} />
+          ) : view === "settings" && web ? (
+            <SettingsView />
+          ) : view === "log" && web && !run ? (
+            shownRunName ? (
+              <div className="space-y-5">
+                <div>
+                  <h1 className="text-2xl font-semibold text-white">{pendingTitle ?? shownRunName}</h1>
+                  <p className="mt-1 font-mono text-sm text-[#888]">{shownRunName}</p>
+                </div>
+                <WorkspaceTabs
+                  view={view}
+                  onSelect={userSetView}
+                  issues={0}
+                  agents={0}
+                  hasLog
+                  logOnly
+                />
+                <ScanLogView run={shownRunName} embedded />
+              </div>
+            ) : (
+              <p className="text-sm text-[#888]">Select a scan to see its process log.</p>
+            )
+          ) : view === "email" ? (
             <EmailReportView
               activeRun={activeRun}
               auth={auth}
@@ -366,7 +531,14 @@ export default function App() {
               <PastRunsView
                 runs={runs}
                 activeRun={activeRun}
-                onSelectRun={selectRun}
+                onSelectRun={(name) => {
+                  selectRun(name);
+                  if (web) userSetView("overview");
+                }}
+                onSelectPending={(name) => {
+                  selectRun(name);
+                  userSetView("log");
+                }}
                 onVerified={() => void onPastRunsVerified()}
               />
             </div>
@@ -377,10 +549,32 @@ export default function App() {
             </div>
           ) : run && counts ? (
             <>
-              <SummaryHeader summary={run.summary} />
+              <SummaryHeader summary={run.summary} title={web ? runListTitle : null} />
+              {web && shownRunName && (
+                <RunControls
+                  run={shownRunName}
+                  info={webInfo}
+                  finished={run.finished}
+                  onChanged={onRunChanged}
+                  onOpenLog={() => userSetView("log")}
+                  onDeleted={onRunDeleted}
+                />
+              )}
               <ActionApprovalBanner />
 
-              {/* Tab strip: shown on small screens where the sidebar is hidden. */}
+              {web ? (
+                <WorkspaceTabs
+                  view={view}
+                  onSelect={(v) => {
+                    setSelectedId(null);
+                    userSetView(v);
+                  }}
+                  issues={run.vulnerabilities.length}
+                  agents={agentCount}
+                  hasLog={!!webInfo?.job?.has_log}
+                />
+              ) : (
+              /* Tab strip: shown on small screens where the sidebar is hidden. */
               <div className="flex gap-5 border-b border-[#2a2a2a] lg:hidden">
                 <TabButton active={view === "overview"} onClick={() => userSetView("overview")}>
                   Pentest Overview
@@ -394,8 +588,11 @@ export default function App() {
                   </TabButton>
                 )}
               </div>
+              )}
 
-              {view === "overview" ? (
+              {view === "log" && web && shownRunName ? (
+                <ScanLogView run={shownRunName} embedded />
+              ) : view === "overview" ? (
                 <OverviewTab
                   summary={run.summary}
                   counts={counts}
@@ -406,7 +603,7 @@ export default function App() {
                   onOpenEmail={openEmailFromOverview}
                 />
               ) : view === "agents" && agentCount > 0 ? (
-                <AgentsTab run={run} canSteer={canSteer} />
+                <AgentsTab run={run} canSteer={web ? !!webInfo?.controllable : canSteer} />
               ) : selected ? (
                 <div className="space-y-4">
                   <button
@@ -429,7 +626,7 @@ export default function App() {
           </div>
         </div>
       </div>
-      <TrustToast message={TRUST_BANNER} />
+      {!web && <TrustToast message={TRUST_BANNER} />}
     </div>
     </ActionApprovalsProvider>
   );
@@ -523,16 +720,19 @@ function formatDuration(seconds: number | null): string | null {
   return `${h}h ${m % 60}m`;
 }
 
-function SummaryHeader({ summary }: { summary: ParsedRunSummary }) {
+function SummaryHeader({ summary, title }: { summary: ParsedRunSummary; title?: string | null }) {
   const duration = formatDuration(summary.durationSeconds);
   return (
     <div>
       <h1 className="text-2xl font-semibold text-white">
-        {runTitle(summary.targets[0] ?? null, summary.runName ?? summary.runId ?? "Pentest results")}
+        {title || runTitle(summary.targets[0] ?? null, summary.runName ?? summary.runId ?? "Pentest results")}
       </h1>
       <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-[#888]">
         {summary.targets.length > 0 && (
-          <span className="font-mono text-[#aaa]">{summary.targets.join(", ")}</span>
+          <span className="font-mono text-[#aaa]">
+            {summary.targets.slice(0, 3).join(", ")}
+            {summary.targets.length > 3 ? ` +${summary.targets.length - 3} more` : ""}
+          </span>
         )}
         {summary.scanMode && <Meta label={summary.scanMode} />}
         {duration && <Meta label={duration} />}
@@ -560,6 +760,7 @@ function FindingsList({
   finished: boolean;
   onSelect: (id: string) => void;
 }) {
+  const { web } = useWebMode();
   const sorted = [...vulnerabilities].sort(
     (a, b) => SEVERITY_ORDER.indexOf(a.severity) - SEVERITY_ORDER.indexOf(b.severity)
   );
@@ -569,7 +770,7 @@ function FindingsList({
         <div className="rounded-xl border border-[#222] bg-[rgba(255,255,255,0.02)] p-8 text-center text-sm text-[#888]">
           {finished ? "No findings in this run." : "No findings yet. The pentest is still running…"}
         </div>
-        {finished && (
+        {finished && !web && (
           <div className="rounded-xl border border-[#222] bg-[rgba(255,255,255,0.02)] p-5">
             <p className="text-sm font-medium text-white">Stay ahead of new exposures</p>
             <p className="mt-0.5 mb-3 text-xs text-[#666]">
@@ -680,6 +881,7 @@ function OverviewTab({
   finished: boolean;
   onOpenEmail: () => void;
 }) {
+  const { web } = useWebMode();
   const sections = (
     [
       ["Executive Summary", summary.executiveSummary],
@@ -705,13 +907,13 @@ function OverviewTab({
 
       {/* Primary CTA: the one primary on Overview. Hidden until the run is
           finished, since a live scan would only email a partial report. */}
-      {finished && (
+      {finished && !web && (
         <div className="animate-card-in">
           <EmailReportCta onOpenEmail={onOpenEmail} />
         </div>
       )}
 
-      {finished && (
+      {finished && !web && (
         <div className="animate-card-in rounded-xl border border-[#222] bg-[rgba(255,255,255,0.02)] p-5">
           <p className="text-sm font-semibold text-white">Strix Cloud</p>
           <p className="mt-0.5 text-xs text-[#666]">Run your next pentest in Strix Cloud.</p>
@@ -779,6 +981,7 @@ function TabButton({
 }
 
 function AgentsTab({ run, canSteer }: { run: LoadedRun; canSteer: boolean }) {
+  const { web } = useWebMode();
   const { agents, events } = run.transcript;
   const graphAgents = useMemo(() => buildGraphAgents(agents, events), [agents, events]);
   // Clicking a graph node opens the agent's transcript in a modal; no node selected means no modal.
@@ -816,7 +1019,8 @@ function AgentsTab({ run, canSteer }: { run: LoadedRun; canSteer: boolean }) {
       {/* Live steering: only in-process while the scan runs. Otherwise omitted. */}
       {steerable && <ScanPromptComposer agents={agents} />}
 
-      {/* Re-run always routes to Strix Cloud. */}
+      {/* Re-run always routes to Strix Cloud (local viewer only). */}
+      {!web && (
       <div className="rounded-xl border border-[#222] bg-[rgba(255,255,255,0.02)] p-5">
         <p className="text-sm font-semibold text-white">Run this pentest with more depth</p>
         <p className="mt-0.5 text-xs text-[#666]">Run this pentest again in Strix Cloud.</p>
@@ -839,6 +1043,7 @@ function AgentsTab({ run, canSteer }: { run: LoadedRun; canSteer: boolean }) {
           />
         </div>
       </div>
+      )}
 
       <AgentDetailModal
         open={selectedAgent !== null}
@@ -848,6 +1053,87 @@ function AgentsTab({ run, canSteer }: { run: LoadedRun; canSteer: boolean }) {
         steerable={steerable}
         onClose={() => setSelectedId(null)}
       />
+    </div>
+  );
+}
+
+/** Web UI: the selected run has no run.json yet (starting) or there are no runs. */
+function WebNoRunData({
+  activeRun,
+  pending,
+  onOpenLog,
+  onLaunch,
+}: {
+  activeRun: string | null;
+  pending: boolean;
+  onOpenLog: () => void;
+  onLaunch: () => void;
+}) {
+  return (
+    <div className="rounded-xl border border-[#222] bg-[rgba(255,255,255,0.02)] p-10 text-center">
+      {activeRun ? (
+        <>
+          {pending && <div className="w-6 h-6 mx-auto mb-3 rounded-full border-2 border-[#333] border-t-white animate-spin" />}
+          <p className="text-sm text-white font-medium">
+            {pending ? "The scan is starting…" : "No data for this run."}
+          </p>
+          <p className="mt-1 text-xs text-[#666]">
+            Results appear here once the scan writes its first state. Watch its progress in the process log.
+          </p>
+          <button
+            onClick={onOpenLog}
+            className="mt-4 inline-flex items-center gap-1.5 rounded-lg border border-[#333] px-3 py-1.5 text-xs font-medium text-[#ddd] hover:border-[#555]"
+          >
+            <ScrollText className="h-3.5 w-3.5" /> Process log
+          </button>
+        </>
+      ) : (
+        <>
+          <p className="text-sm text-white font-medium">No scans yet</p>
+          <p className="mt-1 text-xs text-[#666]">Start your first scan to see results here.</p>
+          <button
+            onClick={onLaunch}
+            className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-white px-4 py-2 text-sm font-semibold text-black hover:opacity-90"
+          >
+            <Plus className="h-4 w-4" /> New scan
+          </button>
+        </>
+      )}
+    </div>
+  );
+}
+
+/** Web UI tabs of one scan's workspace. */
+function WorkspaceTabs({
+  view,
+  onSelect,
+  issues,
+  agents,
+  hasLog,
+  logOnly = false,
+}: {
+  view: View;
+  onSelect: (view: View) => void;
+  issues: number;
+  agents: number;
+  hasLog: boolean;
+  logOnly?: boolean;
+}) {
+  const tabs: { id: View; label: string }[] = logOnly
+    ? [{ id: "log", label: "Log" }]
+    : [
+        { id: "overview", label: "Overview" },
+        { id: "issues", label: issues > 0 ? `Issues (${issues})` : "Issues" },
+        { id: "agents", label: agents > 0 ? `Agents (${agents})` : "Agents" },
+        ...(hasLog ? [{ id: "log" as View, label: "Log" }] : []),
+      ];
+  return (
+    <div className="flex gap-6 border-b border-[#2a2a2a]">
+      {tabs.map((t) => (
+        <TabButton key={t.id} active={view === t.id} onClick={() => onSelect(t.id)}>
+          {t.label}
+        </TabButton>
+      ))}
     </div>
   );
 }

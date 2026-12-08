@@ -1,0 +1,9 @@
+.git
+.venv
+**/node_modules
+**/__pycache__
+strix_runs
+deploy/web/.env
+tests
+benchmarks
+docs

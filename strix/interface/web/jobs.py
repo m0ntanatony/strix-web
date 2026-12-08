@@ -1,0 +1,494 @@
+"""Launch, track, stop and resume headless scans for the web UI.
+
+Every scan runs as its own ``strix -n`` child process with the data directory
+as its working directory, so its output lands in ``<data>/strix_runs/<name>``
+exactly as a CLI run would. The web server only adds bookkeeping:
+
+- ``<data>/.web/jobs/<name>.json``  launch parameters, pid, exit status
+- ``<data>/.web/logs/<name>.log``   the child's stdout/stderr
+
+A run counts as *active* while its process is alive. Children are started in
+their own session, so a stop signals the whole process group.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import logging
+import os
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from strix.core.paths import RUNS_DIR_NAME, run_record_path
+from strix.interface.web.control import CONTROL_ENV
+
+
+logger = logging.getLogger(__name__)
+
+SCAN_MODES = ("quick", "standard", "deep")
+SCOPE_MODES = ("auto", "diff", "full")
+MAX_TARGETS = 100
+MAX_INSTRUCTION_CHARS = 20_000
+_RUN_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+_STOP_GRACE_SECONDS = 45.0
+_LOG_TAIL_MAX_BYTES = 512 * 1024
+
+
+class LaunchError(ValueError):
+    """Invalid launch parameters; the message is safe to show to the user."""
+
+
+def valid_run_name(name: str) -> bool:
+    return bool(_RUN_NAME_RE.fullmatch(name))
+
+
+def _now_iso() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _slug(text: str) -> str:
+    text = re.sub(r"^[a-z]+://", "", text.strip().lower())
+    text = re.sub(r"[^a-z0-9]+", "-", text).strip("-")
+    return (text or "scan")[:40].strip("-") or "scan"
+
+
+@dataclass
+class LaunchRequest:
+    targets: list[str]
+    scan_mode: str = "deep"
+    instruction: str = ""
+    max_budget_usd: float | None = None
+    max_turns: int | None = None
+    scope_mode: str = "auto"
+    diff_base: str | None = None
+    skills: list[str] = field(default_factory=list)
+    run_name: str | None = None
+    # Display name in the UI (e.g. the bug bounty program), not passed to strix.
+    title: str | None = None
+    # Restrict the run to these MCP connections (``--mcp-server``); empty = all.
+    mcp_servers: list[str] = field(default_factory=list)
+
+    @classmethod
+    def from_payload(cls, body: dict[str, Any]) -> LaunchRequest:  # noqa: PLR0912, PLR0915
+        raw_targets = body.get("targets") or []
+        if isinstance(raw_targets, str):
+            raw_targets = raw_targets.splitlines()
+        if not isinstance(raw_targets, list):
+            raise LaunchError("targets must be a list")
+        targets = [str(t).strip() for t in raw_targets if str(t).strip()]
+        instruction = str(body.get("instruction") or "").strip()
+        if not targets:
+            # Headless scans (``strix -n``) always need a target.
+            raise LaunchError("Add at least one target.")
+        if len(targets) > MAX_TARGETS:
+            raise LaunchError(f"At most {MAX_TARGETS} targets per scan.")
+        if any(len(t) > 2048 or "\x00" in t for t in targets):
+            raise LaunchError("A target is too long or contains invalid characters.")
+        if len(instruction) > MAX_INSTRUCTION_CHARS:
+            raise LaunchError(f"Instructions are limited to {MAX_INSTRUCTION_CHARS} characters.")
+
+        scan_mode = str(body.get("scan_mode") or "deep")
+        if scan_mode not in SCAN_MODES:
+            raise LaunchError(f"scan_mode must be one of {', '.join(SCAN_MODES)}")
+        scope_mode = str(body.get("scope_mode") or "auto")
+        if scope_mode not in SCOPE_MODES:
+            raise LaunchError(f"scope_mode must be one of {', '.join(SCOPE_MODES)}")
+
+        budget = body.get("max_budget_usd")
+        max_budget: float | None = None
+        if budget not in (None, ""):
+            try:
+                max_budget = float(budget)  # type: ignore[arg-type]
+            except (TypeError, ValueError) as exc:
+                raise LaunchError("max_budget_usd must be a number") from exc
+            if not (0 < max_budget < 1_000_000):
+                raise LaunchError("max_budget_usd must be positive")
+
+        turns = body.get("max_turns")
+        max_turns: int | None = None
+        if turns not in (None, ""):
+            try:
+                max_turns = int(turns)  # type: ignore[arg-type]
+            except (TypeError, ValueError) as exc:
+                raise LaunchError("max_turns must be an integer") from exc
+            if max_turns <= 0:
+                raise LaunchError("max_turns must be positive")
+
+        raw_skills = body.get("skills") or []
+        if isinstance(raw_skills, str):
+            raw_skills = raw_skills.split(",")
+        skills = [str(s).strip() for s in raw_skills if str(s).strip()]
+        if any(not re.fullmatch(r"[A-Za-z0-9_./-]{1,128}", s) for s in skills):
+            raise LaunchError("Invalid skill name.")
+
+        diff_base = str(body.get("diff_base") or "").strip() or None
+        if diff_base and (diff_base.startswith("-") or len(diff_base) > 256):
+            raise LaunchError("Invalid diff base.")
+
+        run_name = str(body.get("run_name") or "").strip() or None
+        if run_name and not valid_run_name(run_name):
+            raise LaunchError("Run name may contain letters, digits, '.', '_' and '-' only.")
+
+        title = str(body.get("title") or "").strip()[:200] or None
+        raw_mcp = body.get("mcp_servers") or []
+        if not isinstance(raw_mcp, list):
+            raise LaunchError("mcp_servers must be a list")
+        mcp_servers = [str(m).strip() for m in raw_mcp if str(m).strip()]
+        if any(not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", m) for m in mcp_servers):
+            raise LaunchError("Invalid MCP server name.")
+
+        return cls(
+            title=title,
+            mcp_servers=mcp_servers,
+            targets=targets,
+            scan_mode=scan_mode,
+            instruction=instruction,
+            max_budget_usd=max_budget,
+            max_turns=max_turns,
+            scope_mode=scope_mode,
+            diff_base=diff_base,
+            skills=skills,
+            run_name=run_name,
+        )
+
+    def argv(self) -> list[str]:
+        # ``--flag=value`` keeps a value that starts with '-' from being parsed
+        # as an option. No shell is involved anywhere.
+        args = ["-n", f"--scan-mode={self.scan_mode}", f"--scope-mode={self.scope_mode}"]
+        args.extend(f"--target={t}" for t in self.targets)
+        if self.instruction:
+            args.append(f"--instruction={self.instruction}")
+        if self.max_budget_usd is not None:
+            args.append(f"--max-budget={self.max_budget_usd!r}")
+        if self.max_turns is not None:
+            args.append(f"--max-turns={self.max_turns}")
+        if self.diff_base:
+            args.append(f"--diff-base={self.diff_base}")
+        if self.skills:
+            args.append(f"--skills={','.join(self.skills)}")
+        args.extend(f"--mcp-server={m}" for m in self.mcp_servers)
+        return args
+
+    def public(self) -> dict[str, Any]:
+        return {
+            "targets": self.targets,
+            "scan_mode": self.scan_mode,
+            "instruction": self.instruction,
+            "max_budget_usd": self.max_budget_usd,
+            "max_turns": self.max_turns,
+            "scope_mode": self.scope_mode,
+            "diff_base": self.diff_base,
+            "skills": self.skills,
+            "title": self.title,
+            "mcp_servers": self.mcp_servers,
+        }
+
+
+class JobManager:
+    def __init__(self, data_dir: Path, *, strix_command: list[str] | None = None) -> None:
+        self.data_dir = data_dir
+        self.runs_dir = data_dir / RUNS_DIR_NAME
+        self.jobs_dir = data_dir / ".web" / "jobs"
+        self.logs_dir = data_dir / ".web" / "logs"
+        for directory in (self.runs_dir, self.jobs_dir, self.logs_dir):
+            directory.mkdir(parents=True, exist_ok=True)
+        self.strix_command = strix_command or _default_strix_command()
+        self._procs: dict[str, subprocess.Popen[bytes]] = {}
+        self._lock = threading.Lock()
+        self._mark_orphans()
+
+    # -- bookkeeping ---------------------------------------------------------
+
+    def _job_path(self, name: str) -> Path:
+        return self.jobs_dir / f"{name}.json"
+
+    def log_path(self, name: str) -> Path:
+        return self.logs_dir / f"{name}.log"
+
+    def read_job(self, name: str) -> dict[str, Any] | None:
+        if not valid_run_name(name):
+            return None
+        try:
+            data = json.loads(self._job_path(name).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def _write_job(self, name: str, data: dict[str, Any]) -> None:
+        path = self._job_path(name)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        tmp.replace(path)
+
+    def _update_job(self, name: str, **changes: Any) -> None:
+        with self._lock:
+            data = self.read_job(name) or {"run_name": name}
+            data.update(changes)
+            self._write_job(name, data)
+
+    def _mark_orphans(self) -> None:
+        """Jobs left 'running' by a previous server process lost their child."""
+        for path in self.jobs_dir.glob("*.json"):
+            name = path.stem
+            job = self.read_job(name)
+            if not job or job.get("state") not in {"starting", "running", "stopping"}:
+                continue
+            pid = job.get("pid")
+            if isinstance(pid, int) and _pid_alive(pid):
+                continue
+            job.update(state="lost", ended_at=job.get("ended_at") or _now_iso())
+            self._write_job(name, job)
+
+    # -- queries -------------------------------------------------------------
+
+    def is_active(self, name: str) -> bool:
+        with self._lock:
+            proc = self._procs.get(name)
+        if proc is not None:
+            return proc.poll() is None
+        job = self.read_job(name)
+        pid = job.get("pid") if job else None
+        return bool(
+            job and job.get("state") in {"starting", "running", "stopping"}
+            and isinstance(pid, int) and _pid_alive(pid)
+        )  # fmt: skip
+
+    def job_status(self, name: str) -> dict[str, Any] | None:
+        job = self.read_job(name)
+        if job is None:
+            return None
+        return {
+            "state": job.get("state"),
+            "active": self.is_active(name),
+            "exit_code": job.get("exit_code"),
+            "started_at": job.get("started_at"),
+            "ended_at": job.get("ended_at"),
+            "request": job.get("request"),
+            "has_log": self.log_path(name).is_file(),
+        }
+
+    def pending_jobs(self) -> list[dict[str, Any]]:
+        """Web-launched jobs whose run directory does not exist yet (or never will)."""
+        out = []
+        for path in sorted(
+            self.jobs_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True
+        ):
+            name = path.stem
+            if run_record_path(self.runs_dir / name).is_file():
+                continue
+            job = self.read_job(name)
+            if not job:
+                continue
+            request = job.get("request") or {}
+            targets = request.get("targets") or []
+            out.append(
+                {
+                    "title": request.get("title"),
+                    "name": name,
+                    "target": targets[0] if targets else None,
+                    "scan_mode": request.get("scan_mode"),
+                    "state": job.get("state"),
+                    "active": self.is_active(name),
+                    "exit_code": job.get("exit_code"),
+                    "started_at": job.get("started_at"),
+                }
+            )
+        return out
+
+    def read_log(self, name: str, *, max_bytes: int = _LOG_TAIL_MAX_BYTES) -> str:
+        if not valid_run_name(name):
+            return ""
+        path = self.log_path(name)
+        try:
+            size = path.stat().st_size
+            with path.open("rb") as handle:
+                if size > max_bytes:
+                    handle.seek(size - max_bytes)
+                data = handle.read()
+        except OSError:
+            return ""
+        text = data.decode("utf-8", errors="replace")
+        # Strip ANSI escape sequences Rich may still emit.
+        return re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", text)
+
+    # -- actions -------------------------------------------------------------
+
+    def _unique_name(self, request: LaunchRequest) -> str:
+        if request.run_name:
+            if (self.runs_dir / request.run_name).exists() or self._job_path(
+                request.run_name
+            ).exists():
+                raise LaunchError(f"A run named '{request.run_name}' already exists.")
+            return request.run_name
+        label = _slug(request.targets[0]) if request.targets else "instruction"
+        for _ in range(20):
+            name = f"{label}_{secrets.token_hex(2)}"
+            if not (self.runs_dir / name).exists() and not self._job_path(name).exists():
+                return name
+        raise LaunchError("Could not allocate a run name.")
+
+    def launch(self, request: LaunchRequest) -> str:
+        name = self._unique_name(request)
+        self._update_job(
+            name,
+            run_name=name,
+            kind="scan",
+            state="starting",
+            request=request.public(),
+            started_at=_now_iso(),
+            ended_at=None,
+            exit_code=None,
+        )
+        self._spawn(name, request.argv(), run_name_env=name)
+        return name
+
+    def resume(self, name: str, *, max_budget_usd: float | None = None) -> None:
+        if not valid_run_name(name) or not run_record_path(self.runs_dir / name).is_file():
+            raise LaunchError("Unknown run.")
+        if self.is_active(name):
+            raise LaunchError("This run is already active.")
+        argv = ["-n", f"--resume={name}"]
+        if max_budget_usd is None:
+            previous = (self.read_job(name) or {}).get("request") or {}
+            max_budget_usd = previous.get("max_budget_usd")
+        if max_budget_usd is not None:
+            argv.append(f"--max-budget={float(max_budget_usd)!r}")
+        self._update_job(
+            name, run_name=name, state="starting", started_at=_now_iso(), ended_at=None,
+            exit_code=None, resumed=True,
+        )  # fmt: skip
+        self._spawn(name, argv, run_name_env=None)
+
+    def _spawn(self, name: str, argv: list[str], *, run_name_env: str | None) -> None:
+        env = dict(os.environ)
+        env.update(
+            {
+                CONTROL_ENV: "1",
+                "NO_COLOR": "1",
+                "TERM": "dumb",
+                "COLUMNS": "120",
+                "PYTHONUNBUFFERED": "1",
+                "STRIX_NO_UPDATE_CHECK": "1",
+            }
+        )
+        env.pop("STRIX_RUN_NAME", None)
+        if run_name_env:
+            env["STRIX_RUN_NAME"] = run_name_env
+        # Never leak the web password into scan processes (and their sandbox).
+        for key in ("STRIX_WEB_PASSWORD", "STRIX_WEB_PASSWORD_HASH"):
+            env.pop(key, None)
+
+        log_path = self.log_path(name)
+        with log_path.open("ab") as log:
+            log.write(f"\n=== {_now_iso()} strix {' '.join(argv[:3])} ...\n".encode())
+            log.flush()
+            proc = subprocess.Popen(  # noqa: S603 - fixed interpreter + validated args, no shell
+                [*self.strix_command, *argv],
+                cwd=self.data_dir,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        with self._lock:
+            self._procs[name] = proc
+        self._update_job(name, pid=proc.pid, state="running")
+        threading.Thread(target=self._reap, args=(name, proc), daemon=True).start()
+        logger.info("launched scan %s (pid %d)", name, proc.pid)
+
+    def _reap(self, name: str, proc: subprocess.Popen[bytes]) -> None:
+        code = proc.wait()
+        job = self.read_job(name) or {}
+        state = (
+            "stopped"
+            if job.get("state") == "stopping"
+            else ("exited" if code in (0, 2) else "failed")
+        )
+        self._update_job(name, state=state, exit_code=code, ended_at=_now_iso())
+        with self._lock:
+            if self._procs.get(name) is proc:
+                self._procs.pop(name, None)
+        logger.info("scan %s exited with %s", name, code)
+
+    def stop(self, name: str) -> bool:
+        """SIGINT the scan's process group (graceful), escalating to SIGKILL."""
+        job = self.read_job(name)
+        pid = job.get("pid") if job else None
+        if not isinstance(pid, int) or not self.is_active(name):
+            return False
+        self._update_job(name, state="stopping")
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(pid, signal.SIGINT)
+
+        def escalate() -> None:
+            deadline = time.monotonic() + _STOP_GRACE_SECONDS
+            while time.monotonic() < deadline:
+                if not _pid_alive(pid):
+                    return
+                time.sleep(0.5)
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(pid, signal.SIGKILL)
+
+        threading.Thread(target=escalate, daemon=True).start()
+        return True
+
+    def delete(self, name: str) -> bool:
+        if not valid_run_name(name):
+            return False
+        if self.is_active(name):
+            raise LaunchError("Stop the run before deleting it.")
+        removed = False
+        run_dir = (self.runs_dir / name).resolve()
+        if run_dir.parent == self.runs_dir.resolve() and run_dir.is_dir():
+            shutil.rmtree(run_dir)
+            removed = True
+        for path in (self._job_path(name), self.log_path(name)):
+            with contextlib.suppress(FileNotFoundError):
+                path.unlink()
+                removed = True
+        return removed
+
+    def shutdown(self) -> None:
+        """Interrupt every child this server started (used on server exit)."""
+        with self._lock:
+            names = list(self._procs)
+        for name in names:
+            self.stop(name)
+
+
+def _default_strix_command() -> list[str]:
+    """The ``strix`` entry point installed next to this interpreter, if any."""
+    script = Path(sys.executable).with_name("strix")
+    if script.is_file():
+        return [str(script)]
+    return [sys.executable, "-c", "from strix.interface.main import main; main()"]
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    # A zombie child still answers kill(0); treat it as gone.
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as handle:  # noqa: PTH123
+            return handle.read().split(") ", 1)[1][:1] != "Z"
+    except (OSError, IndexError):
+        return True
+
+
+__all__ = ["JobManager", "LaunchError", "LaunchRequest", "valid_run_name"]

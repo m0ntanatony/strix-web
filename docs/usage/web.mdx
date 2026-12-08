@@ -1,0 +1,71 @@
+---
+title: "Web Console"
+description: "Run Strix as a permanent, password-protected web UI with strix web"
+---
+
+`strix web` is a long-running server for the dashboard that `strix view` opens. It does everything the viewer does, and it also:
+
+- **Launches scans** from a form: targets, scan mode, instructions, budget and advanced CLI options. Each scan runs as a headless `strix -n` process on the server.
+- **Controls live scans** started from the console: steer agents, settle action approvals, stop a scan, and resume an interrupted one.
+- **Lists every run** in its data directory, with no email verification.
+- **Edits settings** (model, API keys, sandbox image, approvals and more) in the same `~/.strix/cli-config.json` that the CLI uses.
+- **Downloads reports** as PDF, Markdown, JSON or SARIF.
+- **Shows each scan's process log**.
+
+```bash
+export STRIX_WEB_PASSWORD='a-long-random-password'
+strix web --data-dir /srv/strix --port 8420
+```
+
+Open `http://127.0.0.1:8420` and sign in as `admin` (change it with `--username`).
+
+## Options
+
+<ParamField path="--data-dir" type="string" default="current directory">
+  Holds `strix_runs/` (scan output), `.web/` (process logs, job records, the session signing key). Scans run with this as their working directory. Env: `STRIX_WEB_DATA_DIR`.
+</ParamField>
+
+<ParamField path="--host / --port" type="string / number" default="127.0.0.1 / 8420">
+  Listener. Env: `STRIX_WEB_HOST`, `STRIX_WEB_PORT`.
+</ParamField>
+
+<ParamField path="--secure-cookies" type="boolean">
+  Mark the session cookie `Secure`. Set it when you serve over HTTPS. Env: `STRIX_WEB_SECURE_COOKIES=1`.
+</ParamField>
+
+<ParamField path="--trust-proxy" type="boolean">
+  Trust `X-Forwarded-For/Proto/Host` from a reverse proxy in front of the server. Env: `STRIX_WEB_TRUST_PROXY=1`.
+</ParamField>
+
+<ParamField path="--hash-password" type="boolean">
+  Print a `STRIX_WEB_PASSWORD_HASH` value (PBKDF2) for a password read from stdin. Use it instead of a plaintext `STRIX_WEB_PASSWORD`.
+</ParamField>
+
+## Docker
+
+`deploy/web/` contains a Dockerfile and a Compose file:
+
+```bash
+cp deploy/web/.env.example deploy/web/.env   # set STRIX_WEB_PASSWORD and STRIX_DATA_DIR
+sudo mkdir -p /opt/strix-web/data
+docker compose -f deploy/web/docker-compose.yml up -d --build
+```
+
+Scans start their sandbox containers through the host Docker daemon. The Compose file sets this up:
+
+- **Docker socket mounted.** Anyone who controls the console can run containers on the host. Treat the console password like root access.
+- **Host networking.** The sandbox's ports are published on the host's `127.0.0.1`.
+- **Data directory at the same absolute path.** The host daemon resolves bind mounts (cloned repositories) on the host. A local-path target outside the data directory must also be mounted at an identical path.
+
+## Security
+
+- One operator account. Sessions are HMAC-signed cookies (`HttpOnly`, `SameSite=Strict`) that last 7 days. Deleting `<data-dir>/.web/session.key` signs everyone out.
+- Five failed logins from one address block further attempts for 15 minutes.
+- State-changing requests must be JSON and same-origin.
+- Secrets in Settings are write-only: the browser only sees whether a secret is set.
+- Each live scan exposes a control channel on `127.0.0.1` only. It is guarded by a random token in a `0600` file inside the run directory.
+- The server speaks plain HTTP. Before you expose it beyond a trusted network, put it behind a TLS reverse proxy (nginx, Caddy), then set `STRIX_WEB_SECURE_COOKIES=1` and `STRIX_WEB_TRUST_PROXY=1`.
+
+<Note>
+  Steering and approvals work only for scans the console started. A scan started from a shell can still be viewed, but not controlled.
+</Note>
