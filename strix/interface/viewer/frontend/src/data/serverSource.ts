@@ -669,19 +669,21 @@ export const ISSUE_STATUS_LABELS: Record<IssueStatus, string> = {
   accepted: "Accepted risk",
 };
 
-/** Operator edits layered over what the scan reported, served with each finding. */
-export interface IssueOverlay {
-  edited: boolean;
-  edited_at: string | null;
-  original: Record<string, unknown>;
-  follow_ups: { kind: string; run: string; started_at: string }[];
+/** One entry of a finding's history: an edit, a comment, or work handed to the scan. */
+export interface IssueActivity {
+  id: string;
+  at: string;
+  kind: "edit" | "comment" | "dismissed" | "restored" | "task";
+  text?: string;
+  changes?: Record<string, [unknown, unknown]>;
+  task?: string;
+  delivery?: string;
 }
 
 export interface IssueChanges {
   severity?: string;
   status?: IssueStatus;
   title?: string;
-  note?: string;
 }
 
 export async function updateIssue(
@@ -700,7 +702,10 @@ export async function hideIssue(
   return toResult(await postJson("/api/issues/hide", { run, id, hidden }), "hide_failed");
 }
 
-/** Start a scan that retests or escalates one finding; resolves to its run name. */
+/**
+ * Hand more work on one finding to the scan that found it: a live scan is
+ * steered, a finished one resumed with the task. Never starts a second scan.
+ */
 export async function followUpIssue(
   run: string | null,
   id: string,
@@ -710,5 +715,24 @@ export async function followUpIssue(
   return toResult(
     await postJson("/api/issues/follow-up", { run, id, kind, instruction }),
     "follow_up_failed"
+  );
+}
+
+export async function commentOnIssue(
+  run: string | null,
+  id: string,
+  text: string
+): Promise<ActionResult> {
+  return toResult(await postJson("/api/issues/comment", { run, id, text }), "comment_failed");
+}
+
+export async function deleteIssueComment(
+  run: string | null,
+  id: string,
+  entry: string
+): Promise<ActionResult> {
+  return toResult(
+    await postJson("/api/issues/comment-delete", { run, id, entry }),
+    "delete_failed"
   );
 }

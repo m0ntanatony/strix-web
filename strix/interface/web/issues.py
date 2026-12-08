@@ -1,25 +1,25 @@
-"""Operator edits to a run's findings, plus follow-up scans aimed at one finding.
+"""Operator triage of a run's findings: edits, a comment thread, and follow-up work.
 
-The scan owns ``vulnerabilities.json`` and rewrites it as it goes, so edits made
-in the web UI never touch it. They live beside the run in
-``<data>/.web/issues/<run>.json`` and are merged in whenever findings are
+The scan owns ``vulnerabilities.json`` and rewrites it as it goes, so nothing
+here touches it. Edits, dismissals and the activity thread live beside the run
+in ``<data>/.web/issues/<run>.json`` and are merged in whenever findings are
 served::
 
-    {"edits": {"<finding id>": {...}}, "hidden": ["<finding id>"]}
+    {"edits": {"<id>": {...}}, "hidden": ["<id>"], "activity": {"<id>": [...]}}
 
-A follow-up is a fresh scan aimed at a single finding: *retest* checks whether
-it still reproduces, *escalate* probes how far its impact really goes. Both
-inherit the original scan's targets and instructions, so the program's scope
-and rules carry over.
+A follow-up is extra work on one finding -- *retest* checks whether it still
+reproduces, *escalate* establishes how far its impact really goes. It is given
+to the scan that found it rather than started as a separate scan, so the
+agents keep everything they already know and the results land in the same run.
 """
 
 from __future__ import annotations
 
 import json
+import secrets
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from strix.interface.web.jobs import LaunchError, LaunchRequest
 from strix.utils.secret_files import write_secret_text
 
 
@@ -29,17 +29,24 @@ if TYPE_CHECKING:
 
 SEVERITIES = ("critical", "high", "medium", "low", "info")
 
-# Triage states. The engine does not track these; they are the operator's.
+# Triage states. The engine has no notion of these; they are the operator's.
 STATUSES = ("open", "confirmed", "retesting", "fixed", "duplicate", "false_positive", "accepted")
 
 FOLLOW_UPS = ("retest", "escalate")
 
-_MAX_NOTE = 10_000
+EDITABLE = ("severity", "status", "title")
+
+_MAX_COMMENT = 10_000
 _MAX_TITLE = 300
+_MAX_ACTIVITY = 500
 
 
 class IssueError(Exception):
     """An edit or follow-up the server refused."""
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 def _store_path(data_dir: Path, run: str) -> Path:
@@ -50,12 +57,16 @@ def read_overlay(data_dir: Path, run: str) -> dict[str, Any]:
     try:
         data = json.loads(_store_path(data_dir, run).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return {"edits": {}, "hidden": []}
-    edits = data.get("edits") if isinstance(data, dict) else None
-    hidden = data.get("hidden") if isinstance(data, dict) else None
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    edits = data.get("edits")
+    hidden = data.get("hidden")
+    activity = data.get("activity")
     return {
         "edits": edits if isinstance(edits, dict) else {},
         "hidden": [h for h in hidden if isinstance(h, str)] if isinstance(hidden, list) else [],
+        "activity": activity if isinstance(activity, dict) else {},
     }
 
 
@@ -65,18 +76,26 @@ def _write_overlay(data_dir: Path, run: str, overlay: dict[str, Any]) -> None:
     write_secret_text(path, json.dumps(overlay, indent=2))
 
 
+def _log(overlay: dict[str, Any], issue_id: str, entry: dict[str, Any]) -> dict[str, Any]:
+    entry = {"id": secrets.token_hex(6), "at": _now(), **entry}
+    thread = [*(overlay["activity"].get(issue_id) or []), entry][-_MAX_ACTIVITY:]
+    overlay["activity"][issue_id] = thread
+    return entry
+
+
 def apply_overlay(
     findings: list[Any], overlay: dict[str, Any], *, include_hidden: bool = False
 ) -> list[Any]:
     """Merge operator edits into the scan's findings.
 
-    Edited fields replace the scan's own, and the original is kept under
+    Edited fields replace the scan's own, with the original kept under
     ``web.original`` so the UI can show what the agents actually reported.
-    Findings the operator hid are dropped unless ``include_hidden``, which the
-    UI uses to offer them back.
+    Dismissed findings are dropped unless ``include_hidden``, which the UI uses
+    to offer them back.
     """
     edits = overlay.get("edits") or {}
     hidden = set(overlay.get("hidden") or [])
+    activity = overlay.get("activity") or {}
     out = []
     for finding in findings:
         if not isinstance(finding, dict):
@@ -87,78 +106,107 @@ def apply_overlay(
         if is_hidden and not include_hidden:
             continue
         edit = edits.get(fid)
-        edit = edit if isinstance(edit, dict) else {}
-        fields = {k: v for k, v in edit.items() if k not in {"edited_at", "follow_ups"}}
+        fields = {k: v for k, v in (edit or {}).items() if k in EDITABLE}
         merged = {**finding, **fields}
         merged["web"] = {
             "edited": bool(fields),
             "hidden": is_hidden,
-            "edited_at": edit.get("edited_at"),
+            "edited_at": (edit or {}).get("edited_at"),
             "original": {k: finding.get(k) for k in fields if k in finding},
-            "follow_ups": edit.get("follow_ups") or [],
+            "activity": activity.get(fid) or [],
         }
         out.append(merged)
     return out
 
 
+def _clean(key: str, raw: Any) -> Any:
+    if key == "severity":
+        value = str(raw or "").lower().strip()
+        if value not in SEVERITIES:
+            raise IssueError(f"severity must be one of {', '.join(SEVERITIES)}")
+        return value
+    if key == "status":
+        value = str(raw or "").lower().strip()
+        if value not in STATUSES:
+            raise IssueError(f"status must be one of {', '.join(STATUSES)}")
+        return value
+    value = " ".join(str(raw or "").split())[:_MAX_TITLE]
+    if not value:
+        raise IssueError("Title must not be empty.")
+    return value
+
+
 def update_issue(
-    data_dir: Path, run: str, issue_id: str, changes: dict[str, Any]
+    data_dir: Path,
+    run: str,
+    issue_id: str,
+    changes: dict[str, Any],
+    current: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Validate and store one finding's edits. Returns the stored edit."""
+    """Validate and store edits to one finding, recording what changed."""
     if not issue_id or len(issue_id) > 128:
         raise IssueError("Invalid finding id.")
-    cleaned: dict[str, Any] = {}
-    for key, raw in changes.items():
-        if key == "severity":
-            value = str(raw or "").lower().strip()
-            if value not in SEVERITIES:
-                raise IssueError(f"severity must be one of {', '.join(SEVERITIES)}")
-            cleaned["severity"] = value
-        elif key == "status":
-            value = str(raw or "").lower().strip()
-            if value not in STATUSES:
-                raise IssueError(f"status must be one of {', '.join(STATUSES)}")
-            cleaned["status"] = value
-        elif key == "title":
-            value = " ".join(str(raw or "").split())[:_MAX_TITLE]
-            if not value:
-                raise IssueError("Title must not be empty.")
-            cleaned["title"] = value
-        elif key == "note":
-            value = str(raw or "")
-            if len(value) > _MAX_NOTE:
-                raise IssueError(f"Note is limited to {_MAX_NOTE} characters.")
-            cleaned["note"] = value
-        elif key in {"cvss", "cve"}:
-            cleaned[key] = None if raw in (None, "") else str(raw)[:64]
+    cleaned = {k: _clean(k, v) for k, v in changes.items() if k in EDITABLE}
     if not cleaned:
         raise IssueError("Nothing to change.")
 
     overlay = read_overlay(data_dir, run)
-    stored = {**(overlay["edits"].get(issue_id) or {}), **cleaned}
-    stored["edited_at"] = datetime.now(UTC).isoformat(timespec="seconds")
+    before = current or {}
+    diff = {
+        key: [before.get(key), value]
+        for key, value in cleaned.items()
+        if before.get(key) != value
+    }
+    stored = {**(overlay["edits"].get(issue_id) or {}), **cleaned, "edited_at": _now()}
     overlay["edits"][issue_id] = stored
+    if diff:
+        _log(overlay, issue_id, {"kind": "edit", "changes": diff})
     _write_overlay(data_dir, run, overlay)
     return stored
 
 
 def set_hidden(data_dir: Path, run: str, issue_id: str, *, hidden: bool) -> None:
-    """Hide a finding from the run's list (a false positive), or bring it back."""
+    """Dismiss a finding (a false positive, say), or bring it back."""
     overlay = read_overlay(data_dir, run)
     current = set(overlay["hidden"])
+    if hidden == (issue_id in current):
+        return
     if hidden:
         current.add(issue_id)
     else:
         current.discard(issue_id)
     overlay["hidden"] = sorted(current)
+    _log(overlay, issue_id, {"kind": "dismissed" if hidden else "restored"})
     _write_overlay(data_dir, run, overlay)
 
 
-def record_follow_up(data_dir: Path, run: str, issue_id: str, entry: dict[str, Any]) -> None:
+def add_comment(data_dir: Path, run: str, issue_id: str, text: str) -> dict[str, Any]:
+    body = text.strip()
+    if not body:
+        raise IssueError("Write something first.")
+    if len(body) > _MAX_COMMENT:
+        raise IssueError(f"Comments are limited to {_MAX_COMMENT} characters.")
     overlay = read_overlay(data_dir, run)
-    stored = overlay["edits"].get(issue_id) or {}
-    stored["follow_ups"] = [*(stored.get("follow_ups") or []), entry][-20:]
-    overlay["edits"][issue_id] = stored
+    entry = _log(overlay, issue_id, {"kind": "comment", "text": body})
+    _write_overlay(data_dir, run, overlay)
+    return entry
+
+
+def delete_comment(data_dir: Path, run: str, issue_id: str, entry_id: str) -> bool:
+    """Remove one comment. What the system recorded is not removable."""
+    overlay = read_overlay(data_dir, run)
+    thread = overlay["activity"].get(issue_id) or []
+    kept = [e for e in thread if not (e.get("id") == entry_id and e.get("kind") == "comment")]
+    if len(kept) == len(thread):
+        return False
+    overlay["activity"][issue_id] = kept
+    _write_overlay(data_dir, run, overlay)
+    return True
+
+
+def log_follow_up(data_dir: Path, run: str, issue_id: str, kind: str, delivery: str) -> None:
+    overlay = read_overlay(data_dir, run)
+    _log(overlay, issue_id, {"kind": "task", "task": kind, "delivery": delivery})
     _write_overlay(data_dir, run, overlay)
 
 
@@ -169,25 +217,21 @@ def find_issue(findings: list[Any], issue_id: str) -> dict[str, Any] | None:
     return None
 
 
-def _summarize(finding: dict[str, Any]) -> str:
-    """The finding, as much of it as is useful to hand to a fresh agent."""
-    parts = [f"Title: {finding.get('title') or 'Untitled finding'}"]
+def _reference(finding: dict[str, Any]) -> str:
+    """Enough of the finding to identify it, for an agent that may have lost context."""
+    parts = [f"Finding {finding.get('id')}: {finding.get('title') or 'untitled'}"]
     for label, key in (
         ("Severity", "severity"),
         ("Target", "target"),
         ("Endpoint", "endpoint"),
-        ("HTTP method", "method"),
-        ("CWE", "cwe"),
+        ("Method", "method"),
     ):
         value = finding.get(key)
         if value:
             parts.append(f"{label}: {value}")
     for label, key, limit in (
-        ("Description", "description", 4000),
-        ("Technical analysis", "technical_analysis", 6000),
-        ("Proof of concept", "poc_description", 6000),
-        ("Reproduction script", "poc_script_code", 6000),
-        ("Evidence", "evidence", 4000),
+        ("Proof of concept", "poc_description", 3000),
+        ("Evidence", "evidence", 2000),
     ):
         value = finding.get(key)
         if isinstance(value, str) and value.strip():
@@ -195,102 +239,62 @@ def _summarize(finding: dict[str, Any]) -> str:
     return "\n".join(parts)
 
 
-_RETEST = """FOLLOW-UP SCAN: RETEST ONE FINDING.
+_RETEST = """RETEST ONE OF YOUR FINDINGS.
 
-Do not look for new issues. Verify this one finding, already reported by an
-earlier scan on this target, and nothing else.
+{reference}
 
-{finding}
+Reproduce this finding again, now, and report back:
+1. Whether it still reproduces: CONFIRMED or NOT REPRODUCIBLE.
+2. If it does, the exact request and response from this attempt.
+3. If it does not, what happens instead and what appears to have changed.
 
-Do this:
-1. Reproduce the finding exactly as described above.
-2. State plainly whether it still reproduces: CONFIRMED or NOT REPRODUCIBLE.
-3. If it does, report it with fresh evidence from this run: the exact request
-   and response, and what in them proves it.
-4. If it does not, say what happens instead and what looks to have changed
-   (fixed, rate limited, endpoint gone, needed state missing). Report nothing.
-
-Do not report a finding you could not reproduce in this run."""
-
-_ESCALATE = """FOLLOW-UP SCAN: ESTABLISH THE REAL IMPACT OF ONE FINDING.
-
-An earlier scan found the issue below. Work out how far it actually goes, so it
-can be reported at its true severity, and stay on this one issue.
-
-{finding}
-
-Do this:
-1. Reproduce it first. Everything below rests on that.
-2. Push on what it gives you, and chain it with anything else in scope that it
-   unlocks. Follow where the primitive leads rather than a fixed list.
-3. Stop at the point that proves the impact. Demonstrating read access is
-   enough; do not damage data, degrade the service, or persist on the host.
-4. Report the strongest impact you actually demonstrated, with the evidence for
-   it, and say what you tried that did not work.
-
-Claims are not impact: report only what this run demonstrated. If it does not
-escalate past the original severity, say so."""
+Update the finding with what you learn. Do not start new work beyond this, and
+do not report it as confirmed on the strength of the earlier run alone."""
 
 
-def build_follow_up(
-    kind: str,
-    finding: dict[str, Any],
-    origin_request: dict[str, Any] | None,
-) -> LaunchRequest:
-    """A LaunchRequest that retests or escalates ``finding``.
+_ESCALATE = """ESTABLISH THE REAL IMPACT OF ONE OF YOUR FINDINGS.
 
-    Targets, scope instructions, skills and MCP selection come from the scan the
-    finding belongs to, so the program's scope and rules carry over. A run whose
-    launch parameters are unknown (started from the CLI) cannot be followed up:
-    its scope is not ours to guess.
-    """
+{reference}
+
+Work out how far this actually goes, so it is reported at its true severity:
+1. Reproduce it first. Everything else rests on that.
+2. Push on the access it gives you, and chain it with anything else in scope
+   that it unlocks. Follow where the primitive leads.
+3. Stop at the point that proves the impact. Demonstrating access is enough;
+   do not destroy or alter data, degrade the service, or persist on the host.
+4. Update the finding with the strongest impact you actually demonstrated and
+   the evidence for it, and say what you tried that did not work.
+
+Stay inside the scope you were given. Claims are not impact: report only what
+this attempt demonstrated. If it does not escalate past the current severity,
+say so and leave the severity alone."""
+
+
+def follow_up_message(kind: str, finding: dict[str, Any], extra: str = "") -> str:
+    """The task to hand to the scan's root agent for ``kind`` on ``finding``."""
     if kind not in FOLLOW_UPS:
         raise IssueError(f"kind must be one of {', '.join(FOLLOW_UPS)}")
-    if not origin_request:
-        raise IssueError("Only scans started from the web UI can be followed up.")
-
     template = _RETEST if kind == "retest" else _ESCALATE
-    instruction = template.format(finding=_summarize(finding))
-    scope = str(origin_request.get("instruction") or "").strip()
-    if scope:
-        instruction = f"{instruction}\n\n--- SCOPE AND RULES OF THE ORIGINAL SCAN ---\n{scope}"
-
-    title = str(finding.get("title") or "finding")[:80]
-    try:
-        return LaunchRequest.from_payload(
-            {
-                **origin_request,
-                "instruction": instruction,
-                "title": f"{kind.capitalize()}: {title}",
-                "run_name": None,
-                # A single finding is narrow work; the mode of the original scan
-                # would spend its budget re-exploring the whole target.
-                "scan_mode": "standard" if kind == "escalate" else "quick",
-            }
-        )
-    except LaunchError as exc:
-        raise IssueError(str(exc)) from exc
-
-
-def follow_up_entry(kind: str, run: str) -> dict[str, Any]:
-    return {
-        "kind": kind,
-        "run": run,
-        "started_at": datetime.now(UTC).isoformat(timespec="seconds"),
-    }
+    message = template.format(reference=_reference(finding))
+    note = extra.strip()
+    if note:
+        message = f"{message}\n\nFROM THE OPERATOR:\n{note[:4000]}"
+    return message
 
 
 __all__ = [
+    "EDITABLE",
     "FOLLOW_UPS",
     "SEVERITIES",
     "STATUSES",
     "IssueError",
+    "add_comment",
     "apply_overlay",
-    "build_follow_up",
+    "delete_comment",
     "find_issue",
-    "follow_up_entry",
+    "follow_up_message",
+    "log_follow_up",
     "read_overlay",
-    "record_follow_up",
     "set_hidden",
     "update_issue",
 ]

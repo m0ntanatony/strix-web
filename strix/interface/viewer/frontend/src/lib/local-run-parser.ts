@@ -232,7 +232,6 @@ function parseOneVulnerability(
     cvss_breakdown: (raw.cvss_breakdown as Vulnerability["cvss_breakdown"]) ?? null,
     // Web UI: operator edits the server merged into the scan's own finding.
     web: (raw.web as Vulnerability["web"]) ?? null,
-    note: asStringOrNull(raw.note),
     triage_status: edited,
   };
 }

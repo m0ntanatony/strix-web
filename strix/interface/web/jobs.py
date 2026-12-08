@@ -397,12 +397,21 @@ class JobManager:
         cleaned = " ".join(title.split())[:200]
         self._update_job(name, run_name=name, title=cleaned or None)
 
-    def resume(self, name: str, *, max_budget_usd: float | None = None) -> None:
+    def resume(
+        self, name: str, *, max_budget_usd: float | None = None, instruction: str | None = None
+    ) -> None:
+        """Pick a run back up. ``instruction`` is delivered to its root agent.
+
+        The engine injects it into the root's own session, so the scan keeps
+        everything it already knows and its findings stay in the same run.
+        """
         if not valid_run_name(name) or not run_record_path(self.runs_dir / name).is_file():
             raise LaunchError("Unknown run.")
         if self.is_active(name):
             raise LaunchError("This run is already active.")
         argv = ["-n", f"--resume={name}"]
+        if instruction:
+            argv.append(f"--instruction={instruction}")
         if max_budget_usd is None:
             previous = (self.read_job(name) or {}).get("request") or {}
             max_budget_usd = previous.get("max_budget_usd")

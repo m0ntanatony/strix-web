@@ -481,7 +481,8 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 self._scan_action(path.rsplit("/", 1)[1], body)
             elif path in {"/api/agents/steer", "/api/agents/stop", "/api/approvals/decide"}:
                 self._control_action(path, body)
-            elif path in {"/api/issues/update", "/api/issues/hide", "/api/issues/follow-up"}:
+            elif path in {"/api/issues/update", "/api/issues/hide", "/api/issues/follow-up",
+                          "/api/issues/comment", "/api/issues/comment-delete"}:  # fmt: skip
                 self._issue_action(path.rsplit("/", 1)[1], body)
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown endpoint"})
@@ -570,13 +571,25 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                             HTTPStatus.BAD_REQUEST, {"error": "changes must be an object"}
                         )
                         return
-                    edit = issues.update_issue(state.data_dir, run, issue_id, changes)
+                    current = self._finding(run_dir, issue_id)
+                    edit = issues.update_issue(state.data_dir, run, issue_id, changes, current)
                     self._send_json(HTTPStatus.OK, {"ok": True, "edit": edit})
                 elif action == "hide":
                     issues.set_hidden(
                         state.data_dir, run, issue_id, hidden=bool(body.get("hidden", True))
                     )
                     self._send_json(HTTPStatus.OK, {"ok": True})
+                elif action == "comment":
+                    entry = issues.add_comment(
+                        state.data_dir, run, issue_id, str(body.get("text") or "")
+                    )
+                    self._send_json(HTTPStatus.OK, {"ok": True, "entry": entry})
+                elif action == "comment-delete":
+                    removed = issues.delete_comment(
+                        state.data_dir, run, issue_id, str(body.get("entry") or "")
+                    )
+                    status = HTTPStatus.OK if removed else HTTPStatus.NOT_FOUND
+                    self._send_json(status, {"ok": removed})
                 else:
                     self._send_json(HTTPStatus.OK, self._follow_up(run_dir, issue_id, body))
             except issues.IssueError as exc:
@@ -584,32 +597,50 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
             except LaunchError as exc:
                 self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
 
+        def _finding(self, run_dir: Path, issue_id: str) -> dict[str, Any] | None:
+            overlay = issues.read_overlay(state.data_dir, run_dir.name)
+            merged = issues.apply_overlay(
+                read_vulnerabilities(run_dir), overlay, include_hidden=True
+            )
+            return issues.find_issue(merged, issue_id)
+
         def _follow_up(
             self, run_dir: Path, issue_id: str, body: dict[str, Any]
         ) -> dict[str, Any]:
-            """Start a scan that retests or escalates one finding of this run."""
+            """Hand more work on one finding to the scan that found it.
+
+            A live scan is steered; a finished one is resumed with the task, so
+            either way the work and its results stay in this run rather than
+            starting a scan that would have to rediscover everything.
+            """
             run = run_dir.name
-            overlay = issues.read_overlay(state.data_dir, run)
-            findings = issues.apply_overlay(
-                read_vulnerabilities(run_dir), overlay, include_hidden=True
-            )
-            finding = issues.find_issue(findings, issue_id)
+            finding = self._finding(run_dir, issue_id)
             if finding is None:
                 raise issues.IssueError("Unknown finding.")
             kind = str(body.get("kind") or "")
-            request = issues.build_follow_up(
-                kind, finding, state.jobs.original_request(run)
+            message = issues.follow_up_message(
+                kind, finding, str(body.get("instruction") or "")
             )
-            extra = str(body.get("instruction") or "").strip()
-            if extra:
-                request.instruction = f"{request.instruction}\n\nOPERATOR NOTE:\n{extra}"
-            name = state.jobs.launch(
-                request, follow_up={"of": run, "issue": issue_id, "kind": kind}
-            )
-            issues.record_follow_up(
-                state.data_dir, run, issue_id, issues.follow_up_entry(kind, name)
-            )
-            return {"ok": True, "run": name}
+            root = self._root_agent(run_dir)
+            if root is not None:
+                call_control(run_dir, "/steer", {"agent_id": root, "message": message})
+                delivery = "steered"
+            else:
+                state.jobs.resume(run, instruction=message)
+                delivery = "resumed"
+            issues.log_follow_up(state.data_dir, run, issue_id, kind, delivery)
+            return {"ok": True, "delivery": delivery, "run": run}
+
+        def _root_agent(self, run_dir: Path) -> str | None:
+            """The live scan's root agent, or None when the scan is not running."""
+            try:
+                roster = call_control(run_dir, "/agents", timeout=6).get("agents") or []
+            except ControlUnavailableError:
+                return None
+            for agent in roster:
+                if agent.get("parent_id") is None and agent.get("reachable"):
+                    return str(agent.get("agent_id"))
+            return None
 
         def _control_action(self, path: str, body: dict[str, Any]) -> None:
             run_dir = state.resolve_run(str(body.get("run") or "") or None)

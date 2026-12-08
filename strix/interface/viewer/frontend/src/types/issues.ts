@@ -147,10 +147,17 @@ export interface Vulnerability {
     hidden?: boolean;
     edited_at: string | null;
     original: Record<string, unknown>;
-    follow_ups: { kind: string; run: string; started_at: string }[];
+    /** Edits, comments and work handed to the scan, oldest first. */
+    activity: {
+      id: string;
+      at: string;
+      kind: "edit" | "comment" | "dismissed" | "restored" | "task";
+      text?: string;
+      changes?: Record<string, [unknown, unknown]>;
+      task?: string;
+      delivery?: string;
+    }[];
   } | null;
-  /** Web UI only: the operator's triage note. */
-  note?: string | null;
   /** Web UI only: the operator's triage status, verbatim. */
   triage_status?: string | null;
 }

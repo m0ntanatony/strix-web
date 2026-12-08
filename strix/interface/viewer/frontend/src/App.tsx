@@ -620,7 +620,6 @@ export default function App() {
                     vulnerability={selected}
                     run={shownRunName}
                     onTriaged={() => setReloadKey((k) => k + 1)}
-                    onOpenRun={openRunFromList}
                   />
                 </div>
               ) : (

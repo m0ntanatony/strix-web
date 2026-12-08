@@ -3,12 +3,19 @@ import {
   Check,
   EyeOff,
   Loader2,
+  MessageSquare,
+  PenLine,
   Rocket,
   RotateCw,
   Save,
+  Send,
+  Trash2,
   TriangleAlert,
+  Wand2,
 } from "lucide-react";
 import {
+  commentOnIssue,
+  deleteIssueComment,
   followUpIssue,
   hideIssue,
   ISSUE_STATUSES,
@@ -17,6 +24,7 @@ import {
   type IssueStatus,
 } from "@/data/serverSource";
 import type { Vulnerability } from "@/types/issues";
+import { formatTimeAgo } from "@/lib/utils";
 import { cn } from "@/lib/utils";
 
 const SEVERITIES = ["critical", "high", "medium", "low", "info"] as const;
@@ -29,40 +37,40 @@ const FOLLOW_UPS = [
     kind: "retest" as const,
     label: "Retest",
     icon: RotateCw,
-    blurb: "Start a scan that only checks whether this still reproduces.",
+    blurb: "Ask the scan to reproduce this again and report whether it still holds.",
   },
   {
     kind: "escalate" as const,
     label: "Escalate",
     icon: Rocket,
     blurb:
-      "Start a scan that reproduces this, then pushes it as far as it really goes and chains what it unlocks, inside the same scope.",
+      "Ask the scan to push this as far as it really goes and chain what it unlocks, inside the same scope.",
   },
 ];
 
+type Activity = NonNullable<Vulnerability["web"]>["activity"][number];
+
 /**
- * Triage panel for one finding in the web UI: correct what the agents reported,
- * record where it stands, and start a follow-up scan aimed at it.
+ * Triage panel for one finding: correct what the agents reported, keep a
+ * thread of what was done about it, and hand more work on it back to the scan.
  *
  * Edits never touch the scan's own ``vulnerabilities.json``; the server keeps
- * them alongside the run and merges them in, so the agents' original wording
+ * them beside the run and merges them in, so the agents' original wording
  * stays recoverable.
  */
 export default function IssueTriage({
   issue,
   run,
   onChanged,
-  onOpenRun,
 }: {
   issue: Vulnerability;
   run: string | null;
   onChanged: () => void;
-  onOpenRun?: (name: string) => void;
 }) {
   const overlay = issue.web ?? null;
   const [severity, setSeverity] = useState(issue.severity);
   const [status, setStatus] = useState<IssueStatus>(deriveStatus(issue));
-  const [note, setNote] = useState(issue.note ?? "");
+  const [comment, setComment] = useState("");
   const [extra, setExtra] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
@@ -71,11 +79,9 @@ export default function IssueTriage({
   useEffect(() => {
     setSeverity(issue.severity);
     setStatus(deriveStatus(issue));
-    setNote(issue.note ?? "");
   }, [issue]);
 
-  const dirty =
-    severity !== issue.severity || status !== deriveStatus(issue) || note !== (issue.note ?? "");
+  const dirty = severity !== issue.severity || status !== deriveStatus(issue);
 
   const act = async (
     name: string,
@@ -95,13 +101,14 @@ export default function IssueTriage({
     return result.data ?? {};
   };
 
-  const original = overlay?.original ?? {};
-  const originalSeverity = typeof original.severity === "string" ? original.severity : null;
+  const originalSeverity =
+    typeof overlay?.original?.severity === "string" ? overlay.original.severity : null;
+  const activity = overlay?.activity ?? [];
 
   return (
     <section
       aria-label="Triage"
-      className="space-y-4 rounded-xl border border-[#222] bg-[rgba(255,255,255,0.02)] p-4"
+      className="space-y-5 rounded-xl border border-[#222] bg-[rgba(255,255,255,0.02)] p-4"
     >
       <div className="flex flex-wrap items-end gap-3">
         <label className="space-y-1">
@@ -134,7 +141,7 @@ export default function IssueTriage({
         </label>
         <button
           onClick={() =>
-            void act("save", () => updateIssue(run, issue.id, { severity, status, note }), "Saved.")
+            void act("save", () => updateIssue(run, issue.id, { severity, status }), "Saved.")
           }
           disabled={!dirty || busy !== null}
           className="inline-flex items-center gap-1.5 rounded-lg bg-white px-4 py-2 text-sm font-semibold text-black transition-opacity hover:opacity-90 disabled:opacity-40"
@@ -144,8 +151,8 @@ export default function IssueTriage({
         </button>
         <button
           onClick={() => {
-            if (window.confirm("Hide this finding from the run? You can bring it back from Issues.")) {
-              void act("hide", () => hideIssue(run, issue.id, true), "Hidden.");
+            if (window.confirm("Dismiss this finding? You can restore it from the Issues list.")) {
+              void act("hide", () => hideIssue(run, issue.id, true), "Dismissed.");
             }
           }}
           disabled={busy !== null}
@@ -163,24 +170,13 @@ export default function IssueTriage({
         </p>
       )}
 
-      <label className="block space-y-1">
-        <span className="block text-xs font-medium text-[#999]">Triage note</span>
-        <textarea
-          value={note}
-          onChange={(e) => setNote(e.target.value)}
-          rows={2}
-          placeholder="What you verified, who it was reported to, why the severity changed…"
-          className={cn(control, "w-full resize-y")}
-        />
-      </label>
-
       <div className="space-y-2 border-t border-[#222] pt-4">
-        <p className="text-xs font-medium text-[#999]">Follow-up scan</p>
+        <p className="text-xs font-medium text-[#999]">Give this finding back to the scan</p>
         <textarea
           value={extra}
           onChange={(e) => setExtra(e.target.value)}
           rows={2}
-          placeholder="Optional: anything to tell the follow-up agents (a test account, an angle to try first)."
+          placeholder="Optional: anything to tell the agents (a test account, an angle to try first)."
           className={cn(control, "w-full resize-y text-xs")}
         />
         <div className="flex flex-wrap gap-2">
@@ -189,15 +185,15 @@ export default function IssueTriage({
               key={f.kind}
               title={f.blurb}
               disabled={busy !== null}
-              onClick={async () => {
-                const data = await act(
+              onClick={() =>
+                void act(
                   f.kind,
                   () => followUpIssue(run, issue.id, f.kind, extra.trim() || undefined),
-                  `Started a ${f.label.toLowerCase()} scan.`
-                );
-                const name = typeof data?.run === "string" ? data.run : null;
-                if (name && onOpenRun) onOpenRun(name);
-              }}
+                  "Sent to the scan."
+                ).then((data) => {
+                  if (data) setExtra("");
+                })
+              }
               className="inline-flex items-center gap-1.5 rounded-lg border border-white/20 px-3 py-2 text-sm text-white transition-colors hover:bg-white/[0.06] disabled:opacity-40"
             >
               {busy === f.kind ? <Loader2 className="h-4 w-4 animate-spin" /> : <f.icon className="h-4 w-4" />}
@@ -205,22 +201,47 @@ export default function IssueTriage({
             </button>
           ))}
         </div>
-        <p className="text-[11px] text-[#666]">{FOLLOW_UPS[1].blurb}</p>
-        {(overlay?.follow_ups ?? []).length > 0 && (
-          <ul className="space-y-1 pt-1">
-            {(overlay?.follow_ups ?? []).map((f) => (
-              <li key={f.run} className="text-xs text-[#999]">
-                <button
-                  onClick={() => onOpenRun?.(f.run)}
-                  className="font-mono text-[#bbb] underline-offset-2 hover:text-white hover:underline"
-                >
-                  {f.run}
-                </button>
-                <span className="ml-2 capitalize text-[#666]">{f.kind}</span>
-              </li>
-            ))}
-          </ul>
-        )}
+        <p className="text-[11px] text-[#666]">
+          The work goes to this scan's agents, so it keeps what they already know and the results
+          land here. A finished scan is picked back up to do it.
+        </p>
+      </div>
+
+      <div className="space-y-3 border-t border-[#222] pt-4">
+        <p className="flex items-center gap-1.5 text-xs font-medium text-[#999]">
+          <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
+          History
+        </p>
+        <Thread
+          activity={activity}
+          busy={busy}
+          onDelete={(entry) =>
+            void act("delete-comment", () => deleteIssueComment(run, issue.id, entry), "Deleted.")
+          }
+        />
+        <div className="flex items-start gap-2">
+          <textarea
+            value={comment}
+            onChange={(e) => setComment(e.target.value)}
+            rows={2}
+            placeholder="Add a comment: what you verified, who it went to, why the severity changed…"
+            className={cn(control, "flex-1 resize-y")}
+          />
+          <button
+            onClick={() =>
+              void act("comment", () => commentOnIssue(run, issue.id, comment), "Added.").then(
+                (data) => {
+                  if (data) setComment("");
+                }
+              )
+            }
+            disabled={!comment.trim() || busy !== null}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#333] px-3 py-2 text-sm text-[#ddd] transition-colors hover:border-[#555] disabled:opacity-40"
+          >
+            {busy === "comment" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
+            Comment
+          </button>
+        </div>
       </div>
 
       {message && (
@@ -231,6 +252,73 @@ export default function IssueTriage({
       )}
     </section>
   );
+}
+
+function Thread({
+  activity,
+  busy,
+  onDelete,
+}: {
+  activity: Activity[];
+  busy: string | null;
+  onDelete: (entryId: string) => void;
+}) {
+  if (activity.length === 0) {
+    return <p className="text-xs text-[#666]">Nothing recorded yet.</p>;
+  }
+  return (
+    <ol className="space-y-2.5">
+      {[...activity].reverse().map((entry) => (
+        <li key={entry.id} className="group flex gap-2.5">
+          <span className="mt-1 flex-shrink-0 text-[#555]">{iconFor(entry)}</span>
+          <span className="min-w-0 flex-1">
+            <span className="block text-sm text-[#ddd]">{describe(entry)}</span>
+            <span className="text-[11px] text-[#666]">{formatTimeAgo(entry.at)}</span>
+          </span>
+          {entry.kind === "comment" && (
+            <button
+              onClick={() => onDelete(entry.id)}
+              disabled={busy !== null}
+              title="Delete comment"
+              className="flex-shrink-0 text-[#555] opacity-0 transition-opacity hover:text-red-400 group-hover:opacity-100"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+function iconFor(entry: Activity) {
+  const cls = "h-3.5 w-3.5";
+  if (entry.kind === "comment") return <MessageSquare className={cls} />;
+  if (entry.kind === "task") return <Wand2 className={cls} />;
+  if (entry.kind === "dismissed" || entry.kind === "restored") return <EyeOff className={cls} />;
+  return <PenLine className={cls} />;
+}
+
+function describe(entry: Activity): string {
+  if (entry.kind === "comment") return entry.text ?? "";
+  if (entry.kind === "dismissed") return "Dismissed as not a finding";
+  if (entry.kind === "restored") return "Restored to the findings list";
+  if (entry.kind === "task") {
+    const how =
+      entry.delivery === "resumed"
+        ? "the scan was picked back up to do it"
+        : "sent to the running scan";
+    return `${entry.task === "escalate" ? "Escalation" : "Retest"} requested — ${how}`;
+  }
+  const changes = Object.entries(entry.changes ?? {});
+  if (changes.length === 0) return "Edited";
+  return changes
+    .map(([field, [from, to]]) =>
+      from == null || from === ""
+        ? `${field} set to ${String(to)}`
+        : `${field} ${String(from)} → ${String(to)}`
+    )
+    .join(", ");
 }
 
 /** The operator's own triage status; "open" until they set one. */

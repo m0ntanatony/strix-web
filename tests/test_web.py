@@ -17,8 +17,8 @@ import pytest
 from strix.config import loader
 from strix.core.agents import AgentCoordinator
 from strix.interface.scan_setup import _requested_run_name
-from strix.interface.web import issues, settings_store
 from strix.interface.web import scope as scope_module
+from strix.interface.web import settings_store
 from strix.interface.web.auth import WebAuth, hash_password
 from strix.interface.web.control import (
     ControlUnavailableError,
@@ -69,6 +69,8 @@ run = pathlib.Path("strix_runs") / name
 run.mkdir(parents=True, exist_ok=True)
 (run / "run.json").write_text(json.dumps({"run_name": name, "status": "running", "end_time": None}))
 print("fake scan started", " ".join(sys.argv[1:]), flush=True)
+# Let tests assert on what the web server actually passed to the CLI.
+pathlib.Path("argv.json").write_text(json.dumps(sys.argv[1:]))
 def stop(*_):
     record = {"run_name": name, "status": "interrupted", "end_time": "x"}
     (run / "run.json").write_text(json.dumps(record))
@@ -815,61 +817,78 @@ def test_issue_edits_overlay_the_scan_findings(web: tuple[Client, WebState]) -> 
     assert len(client.get("/api/vulnerabilities?run=r1")[1]) == 1
 
 
-def test_follow_up_scan_inherits_scope_and_links_back(web: tuple[Client, WebState]) -> None:
+def test_follow_up_resumes_the_same_scan_with_the_task(web: tuple[Client, WebState]) -> None:
+    """Extra work on a finding belongs to the scan that found it.
+
+    A finished scan is resumed with the task as its instruction, so the agents
+    keep their context and the results land in the same run.
+    """
     client, state = web
     client.login()
-    _make_run(state.data_dir, "r1")
-    # A run the web UI started: its launch parameters carry the program scope.
-    state.jobs._update_job(
-        "r1",
-        run_name="r1",
-        state="exited",
-        request={
-            "targets": ["https://example.com"],
-            "instruction": "OUT OF SCOPE: blog.example.com",
-            "scan_mode": "deep",
-            "skills": ["vulnerabilities/xss"],
-        },
-    )
+    _make_run(state.data_dir, "r1", status="stopped")
 
     status, body = client.post(
-        "/api/issues/follow-up", {"run": "r1", "id": "v1", "kind": "escalate"}
+        "/api/issues/follow-up",
+        {"run": "r1", "id": "v1", "kind": "escalate", "instruction": "Test account: alice"},
     )
     assert status == 200, body
-    child = body["run"]
-    request = state.jobs.read_job(child)["request"]
-    assert request["targets"] == ["https://example.com"]
-    assert request["skills"] == ["vulnerabilities/xss"]
-    assert "OUT OF SCOPE: blog.example.com" in request["instruction"]
-    assert "XSS" in request["instruction"]
-    assert request["title"].startswith("Escalate:")
-    assert state.jobs.read_job(child)["follow_up"] == {
-        "of": "r1",
-        "issue": "v1",
-        "kind": "escalate",
-    }
-    # The finding records the follow-up so the UI can link to it.
-    edits = issues.read_overlay(state.data_dir, "r1")["edits"]
-    assert edits["v1"]["follow_ups"][0]["run"] == child
+    assert body == {"ok": True, "delivery": "resumed", "run": "r1"}
+    # No second run was created.
+    assert {r["name"] for r in client.get("/api/runs")[1]["runs"]} == {"r1"}
+
+    recorded = state.data_dir / "argv.json"
+    _wait(recorded.is_file)
+    argv = recorded.read_text()
+    assert "--resume=r1" in argv
+    assert "ESTABLISH THE REAL IMPACT" in argv
+    assert "Test account: alice" in argv
+    # The finding is identified for an agent that has lost the thread.
+    assert "XSS" in argv
+    client.post("/api/scans/stop", {"run": "r1"})
+    _wait(lambda: not state.jobs.is_active("r1"))
+
+    thread = client.get("/api/vulnerabilities?run=r1")[1][0]["web"]["activity"]
+    assert thread[-1]["kind"] == "task"
+    assert thread[-1]["task"] == "escalate"
+    assert thread[-1]["delivery"] == "resumed"
 
     assert client.post("/api/issues/follow-up", {"run": "r1", "id": "v1", "kind": "nope"})[0] == 400
-    assert (
-        client.post("/api/issues/follow-up", {"run": "r1", "id": "zz", "kind": "retest"})[0] == 400
-    )
-    _wait(lambda: state.jobs.is_active(child))
-    client.post("/api/scans/stop", {"run": child})
-    _wait(lambda: not state.jobs.is_active(child))
+    unknown = client.post("/api/issues/follow-up", {"run": "r1", "id": "zz", "kind": "retest"})
+    assert unknown[0] == 400
 
 
-def test_follow_up_needs_a_web_started_run(web: tuple[Client, WebState]) -> None:
+def test_issue_activity_records_edits_and_comments(web: tuple[Client, WebState]) -> None:
     client, state = web
     client.login()
-    _make_run(state.data_dir, "cli_only")
-    status, body = client.post(
-        "/api/issues/follow-up", {"run": "cli_only", "id": "v1", "kind": "retest"}
+    _make_run(state.data_dir, "r3")
+
+    client.post(
+        "/api/issues/update", {"run": "r3", "id": "v1", "changes": {"severity": "critical"}}
     )
-    assert status == 400
-    assert "web UI" in body["error"]
+    status, body = client.post(
+        "/api/issues/comment", {"run": "r3", "id": "v1", "text": "  Reported to the program.  "}
+    )
+    assert status == 200, body
+    client.post("/api/issues/hide", {"run": "r3", "id": "v1"})
+
+    thread = client.get("/api/vulnerabilities?run=r3&hidden=1")[1][0]["web"]["activity"]
+    assert [e["kind"] for e in thread] == ["edit", "comment", "dismissed"]
+    assert thread[0]["changes"] == {"severity": ["high", "critical"]}
+    assert thread[1]["text"] == "Reported to the program."
+    assert all(e["at"] and e["id"] for e in thread)
+
+    # An unchanged value is not worth an entry.
+    same = {"run": "r3", "id": "v1", "changes": {"severity": "critical"}}
+    client.post("/api/issues/update", same)
+    assert len(client.get("/api/vulnerabilities?run=r3&hidden=1")[1][0]["web"]["activity"]) == 3
+
+    assert client.post("/api/issues/comment", {"run": "r3", "id": "v1", "text": " "})[0] == 400
+    # Comments are the operator's to remove; the record of an edit is not.
+    drop = {"run": "r3", "id": "v1"}
+    assert client.post("/api/issues/comment-delete", {**drop, "entry": thread[0]["id"]})[0] == 404
+    assert client.post("/api/issues/comment-delete", {**drop, "entry": thread[1]["id"]})[0] == 200
+    left = client.get("/api/vulnerabilities?run=r3&hidden=1")[1][0]["web"]["activity"]
+    assert [e["kind"] for e in left] == ["edit", "dismissed"]
 
 
 def test_run_list_counts_follow_issue_edits(web: tuple[Client, WebState]) -> None:
@@ -888,3 +907,34 @@ def test_run_list_counts_follow_issue_edits(web: tuple[Client, WebState]) -> Non
     client.post("/api/issues/hide", {"run": "r2", "id": "v1"})
     emptied = next(r for r in client.get("/api/runs")[1]["runs"] if r["name"] == "r2")
     assert emptied["severity_counts"]["critical"] == 0
+
+
+def test_follow_up_steers_a_live_scan_instead_of_resuming(
+    web: tuple[Client, WebState], scan_loop: asyncio.AbstractEventLoop
+) -> None:
+    """A running scan is given the task directly; nothing is restarted."""
+    client, state = web
+    run_dir = _make_run(state.data_dir, "live", status="running", end=False)
+    coordinator = _FakeCoordinator()
+    coordinator.names = {"root": "strix", "done": "scribe"}
+    coordinator.parent_of = {"root": None, "done": "root"}
+    server = ScanControlServer(run_dir, coordinator, scan_loop)
+    server.start()
+    try:
+        client.login()
+        status, body = client.post(
+            "/api/issues/follow-up", {"run": "live", "id": "v1", "kind": "retest"}
+        )
+        assert status == 200, body
+        assert body["delivery"] == "steered"
+        # Delivered to the root agent of this scan, not a new process.
+        agent_id, message = coordinator.sent[-1]
+        assert agent_id == "root"
+        assert "RETEST ONE OF YOUR FINDINGS" in message["content"]
+        assert message["from"] == "user"
+        assert not state.jobs.is_active("live")
+    finally:
+        server.stop()
+
+    thread = client.get("/api/vulnerabilities?run=live")[1][0]["web"]["activity"]
+    assert thread[-1] == {**thread[-1], "kind": "task", "task": "retest", "delivery": "steered"}
