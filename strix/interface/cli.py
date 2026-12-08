@@ -230,6 +230,9 @@ async def run_cli(args: Any) -> None:  # noqa: PLR0915
                 report_state.get_run_dir(), coordinator, asyncio.get_running_loop()
             )
             control_server.start()
+            # A human is attached: let steering reach every agent, not just the
+            # root, even though the scan itself stays autonomous.
+            coordinator.steerable = True
         except Exception:
             logger.exception("could not start the web control channel")
             control_server = None

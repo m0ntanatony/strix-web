@@ -3,7 +3,9 @@ import {
   Download,
   FileText,
   Loader2,
+  Pencil,
   Play,
+  RotateCcw,
   ScrollText,
   Square,
   Trash2,
@@ -12,7 +14,9 @@ import {
   deleteScan,
   downloadUrl,
   fetchScanLog,
+  renameScan,
   resumeScan,
+  retryScan,
   stopScan,
   type DownloadFormat,
   type JobStatus,
@@ -41,6 +45,7 @@ export function RunControls({
   onChanged,
   onOpenLog,
   onDeleted,
+  onOpenRun,
 }: {
   run: string;
   info: RunWebInfo | null;
@@ -48,16 +53,24 @@ export function RunControls({
   onChanged: () => void;
   onOpenLog: () => void;
   onDeleted: () => void;
+  /** Open a run this one spawned (a retry). */
+  onOpenRun?: (name: string) => void;
 }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const active = info?.active ?? false;
+  // The run name an action created (a retry), so the caller can open it.
+  const lastRun = useRef<string | null>(null);
 
-  const act = async (name: string, fn: () => Promise<{ ok: boolean; error?: string }>) => {
+  const act = async (
+    name: string,
+    fn: () => Promise<{ ok: boolean; error?: string; data?: Record<string, unknown> }>
+  ) => {
     setBusy(name);
     setError(null);
     const result = await fn();
     setBusy(null);
+    lastRun.current = typeof result.data?.run === "string" ? result.data.run : null;
     if (!result.ok) setError(result.error ?? "Action failed.");
     else onChanged();
     return result.ok;
@@ -90,6 +103,31 @@ export function RunControls({
             Resume
           </button>
         )}
+        {!active && (info?.job?.request != null) && (
+          <button
+            className={button}
+            disabled={busy !== null}
+            title="Start the same scan again as a new run"
+            onClick={async () => {
+              const result = await act("retry", () => retryScan(run));
+              if (result && lastRun.current && onOpenRun) onOpenRun(lastRun.current);
+            }}
+          >
+            {busy === "retry" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RotateCcw className="h-3.5 w-3.5" />}
+            Run again
+          </button>
+        )}
+        <button
+          className={button}
+          disabled={busy !== null}
+          onClick={async () => {
+            const next = window.prompt("Name this scan", info?.job?.title ?? "");
+            if (next === null) return;
+            await act("rename", () => renameScan(run, next));
+          }}
+        >
+          <Pencil className="h-3.5 w-3.5" /> Rename
+        </button>
         {(info?.job?.has_log ?? false) && (
           <button className={button} onClick={onOpenLog}>
             <ScrollText className="h-3.5 w-3.5" /> Process log

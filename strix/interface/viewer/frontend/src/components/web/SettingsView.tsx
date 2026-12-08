@@ -1,5 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
-import { Check, ChevronDown, Loader2, Settings as SettingsIcon } from "lucide-react";
+import {
+  Check,
+  ChevronDown,
+  Loader2,
+  Plug,
+  Settings as SettingsIcon,
+  SlidersHorizontal,
+  Sparkles,
+} from "lucide-react";
 import { fetchSettings, saveSettings, type SettingField } from "@/data/serverSource";
 import { cn } from "@/lib/utils";
 import { Card } from "@/components/web/LaunchScanView";
@@ -22,38 +30,48 @@ function toText(value: unknown): string {
  */
 type SettingsTab = "general" | "mcp" | "skills";
 
+const TABS: { id: SettingsTab; label: string; hint: string; icon: typeof Plug }[] = [
+  { id: "general", label: "General", hint: "Model, keys, limits", icon: SlidersHorizontal },
+  { id: "mcp", label: "MCP servers", hint: "Extra agent tools", icon: Plug },
+  { id: "skills", label: "Skills", hint: "Knowledge packs", icon: Sparkles },
+];
+
 export default function SettingsView() {
   const [tab, setTab] = useState<SettingsTab>("general");
+  const active = TABS.find((t) => t.id === tab) ?? TABS[0];
   return (
     <div className="space-y-6">
-      <div>
-        <div className="flex items-center gap-2">
-          <SettingsIcon className="w-5 h-5 text-[#888]" aria-hidden="true" />
-          <h1 className="text-2xl font-semibold text-white">Settings</h1>
-        </div>
+      <div className="flex items-center gap-2">
+        <SettingsIcon className="h-5 w-5 text-[#888]" aria-hidden="true" />
+        <h1 className="text-2xl font-semibold text-white">Settings</h1>
       </div>
-      <div className="flex gap-6 border-b border-[#2a2a2a]">
-        {(
-          [
-            ["general", "General"],
-            ["mcp", "MCP servers"],
-            ["skills", "Skills"],
-          ] as const
-        ).map(([id, label]) => (
-          <button
-            key={id}
-            onClick={() => setTab(id)}
-            className={cn(
-              "relative pb-2.5 text-sm font-semibold transition-colors",
-              tab === id ? "text-white" : "text-[#666] hover:text-white"
-            )}
-          >
-            {label}
-            {tab === id && <span className="absolute inset-x-0 bottom-0 h-0.5 rounded-full bg-white" />}
-          </button>
-        ))}
+
+      <div className="flex flex-col gap-6 lg:flex-row lg:items-start">
+        {/* Side menu: a horizontal strip would wrap once sections are added. */}
+        <nav className="flex gap-1 overflow-x-auto lg:w-52 lg:flex-shrink-0 lg:flex-col lg:overflow-visible">
+          {TABS.map((t) => (
+            <button
+              key={t.id}
+              onClick={() => setTab(t.id)}
+              aria-current={tab === t.id ? "page" : undefined}
+              className={cn(
+                "flex flex-shrink-0 items-center gap-2.5 rounded-lg px-3 py-2 text-left transition-colors lg:w-full",
+                tab === t.id ? "bg-white/[0.09] text-white" : "text-[#999] hover:bg-white/[0.05] hover:text-white"
+              )}
+            >
+              <t.icon className="h-4 w-4 flex-shrink-0" aria-hidden="true" />
+              <span className="min-w-0">
+                <span className="block truncate text-sm font-medium">{t.label}</span>
+                <span className="hidden truncate text-[11px] text-[#666] lg:block">{t.hint}</span>
+              </span>
+            </button>
+          ))}
+        </nav>
+
+        <section className="min-w-0 flex-1" aria-label={active.label}>
+          {tab === "general" ? <GeneralSettings /> : tab === "mcp" ? <McpSettings /> : <SkillsSettings />}
+        </section>
       </div>
-      {tab === "general" ? <GeneralSettings /> : tab === "mcp" ? <McpSettings /> : <SkillsSettings />}
     </div>
   );
 }
@@ -121,7 +139,7 @@ function GeneralSettings() {
   };
 
   return (
-    <div className="space-y-6 max-w-3xl">
+    <div className="max-w-3xl space-y-6 pb-24">
       <div>
         <p className="text-sm text-[#888]">
           Applied to every scan started after you save. Stored in{" "}
@@ -179,7 +197,7 @@ function GeneralSettings() {
       )}
 
       {fields && (
-        <div className="sticky bottom-4 flex items-center gap-3">
+        <div className="sticky bottom-0 -mx-4 flex flex-wrap items-center gap-3 border-t border-[#222] bg-black/95 px-4 py-3 backdrop-blur">
           <button
             onClick={() => void save()}
             disabled={!dirty || saving}
@@ -265,11 +283,13 @@ function SettingInput({
   const removable = (field.is_set && !cleared) || value !== undefined;
   return (
     <div className="space-y-1.5">
-      <div className="flex items-center gap-2">
-        <span className="font-mono text-xs font-medium text-[#ddd]">{field.key}</span>
+      <div className="flex min-w-0 items-center gap-2">
+        <span className="min-w-0 flex-1 truncate font-mono text-xs font-medium text-[#ddd]" title={field.key}>
+          {field.key}
+        </span>
         {field.env_override && (
           <span
-            className="rounded px-1.5 py-0.5 text-[10px] font-medium text-amber-300 bg-amber-500/10"
+            className="flex-shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium text-amber-300 bg-amber-500/10"
             title="An environment variable of the server overrides this value in every scan."
           >
             env override
@@ -279,7 +299,7 @@ function SettingInput({
           <button
             type="button"
             onClick={onClear}
-            className="ml-auto text-[11px] text-[#666] hover:text-red-400 transition-colors"
+            className="flex-shrink-0 text-[11px] text-[#666] transition-colors hover:text-red-400"
           >
             Clear
           </button>

@@ -75,6 +75,10 @@ class AgentCoordinator:
         self._lock = asyncio.Lock()
         self._snapshot_path: Path | None = None
         self.is_shutting_down = False
+        # A human is attached and may message any agent, even though the run is
+        # autonomous (no ``wait_for_user``, still ends on ``finish_scan``). Set
+        # by the web control channel; see ``execution._drive_agent``.
+        self.steerable = False
         self.root_finish_tool = "finish_scan"
         self._budget_stopped = False
         self._reserve_stopped = False
@@ -380,6 +384,21 @@ class AgentCoordinator:
                 runtime.interrupt_on_message = interrupt_on_message
             if resumable is not None:
                 runtime.resumable = resumable
+
+    async def take_user_redirect(self, agent_id: str) -> bool:
+        """True when ``agent_id`` was parked by a user message it has not read.
+
+        Lets an autonomous run honour steering: the driver loops while this
+        holds instead of ending the agent the moment a message parks it.
+        """
+        async with self._lock:
+            runtime = self.runtimes.get(agent_id)
+            return (
+                self.statuses.get(agent_id) == "waiting"
+                and self.pending_counts.get(agent_id, 0) > 0
+                and runtime is not None
+                and any(item.get("from") == "user" for item in runtime.mailbox)
+            )
 
     async def mark_running(self, agent_id: str) -> None:
         async with self._lock:

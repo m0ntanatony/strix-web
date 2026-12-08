@@ -275,8 +275,20 @@ class JobManager:
             "started_at": job.get("started_at"),
             "ended_at": job.get("ended_at"),
             "request": job.get("request"),
+            "title": self.title_of(name, job),
+            "follow_up": job.get("follow_up"),
+            "retry_of": job.get("retry_of"),
             "has_log": self.log_path(name).is_file(),
         }
+
+    @staticmethod
+    def title_of(name: str, job: dict[str, Any] | None) -> str | None:
+        """Display title: a rename wins over the title given at launch."""
+        del name
+        if not job:
+            return None
+        title = job.get("title") or (job.get("request") or {}).get("title")
+        return str(title) if title else None
 
     def pending_jobs(self) -> list[dict[str, Any]]:
         """Web-launched jobs whose run directory does not exist yet (or never will)."""
@@ -294,7 +306,7 @@ class JobManager:
             targets = request.get("targets") or []
             out.append(
                 {
-                    "title": request.get("title"),
+                    "title": self.title_of(name, job),
                     "name": name,
                     "target": targets[0] if targets else None,
                     "scan_mode": request.get("scan_mode"),
@@ -338,7 +350,8 @@ class JobManager:
                 return name
         raise LaunchError("Could not allocate a run name.")
 
-    def launch(self, request: LaunchRequest) -> str:
+    def launch(self, request: LaunchRequest, **links: Any) -> str:
+        """Start a scan. ``links`` (``retry_of``, ``follow_up``) are recorded as-is."""
         name = self._unique_name(request)
         self._update_job(
             name,
@@ -349,9 +362,40 @@ class JobManager:
             started_at=_now_iso(),
             ended_at=None,
             exit_code=None,
+            **links,
         )
         self._spawn(name, request.argv(), run_name_env=name)
         return name
+
+    def original_request(self, name: str) -> dict[str, Any] | None:
+        """The launch parameters of a web-started run, or None for CLI runs."""
+        request = (self.read_job(name) or {}).get("request")
+        return request if isinstance(request, dict) else None
+
+    def retry(self, name: str) -> str:
+        """Run the same scan again from scratch as a new run.
+
+        Unlike ``resume`` (which continues an interrupted run in place) this
+        works for scans that never got going, such as a failed start.
+        """
+        if not valid_run_name(name):
+            raise LaunchError("Unknown run.")
+        if self.is_active(name):
+            raise LaunchError("This run is still active.")
+        previous = self.original_request(name)
+        if previous is None:
+            raise LaunchError("Only scans started from the web UI can be retried.")
+        request = LaunchRequest.from_payload({**previous, "run_name": None})
+        return self.launch(request, retry_of=name)
+
+    def rename(self, name: str, title: str) -> None:
+        """Set a run's display title. Also works for runs started from the CLI."""
+        if not valid_run_name(name) or not (
+            (self.runs_dir / name).is_dir() or self._job_path(name).is_file()
+        ):
+            raise LaunchError("Unknown run.")
+        cleaned = " ".join(title.split())[:200]
+        self._update_job(name, run_name=name, title=cleaned or None)
 
     def resume(self, name: str, *, max_budget_usd: float | None = None) -> None:
         if not valid_run_name(name) or not run_record_path(self.runs_dir / name).is_file():

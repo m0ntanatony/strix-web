@@ -76,6 +76,24 @@ class ScanControlServer:
             raise RuntimeError("scan loop is closed")
         return asyncio.run_coroutine_threadsafe(coro, self.loop).result(timeout=timeout)
 
+    def agents(self) -> list[dict[str, Any]]:
+        """Every agent with the status the control channel sees, for steering."""
+
+        async def snapshot() -> list[dict[str, Any]]:
+            async with self.coordinator._lock:
+                return [
+                    {
+                        "agent_id": agent_id,
+                        "name": self.coordinator.names.get(agent_id, agent_id),
+                        "parent_id": self.coordinator.parent_of.get(agent_id),
+                        "status": status,
+                        "reachable": not self.coordinator._unreachable_locked(agent_id),
+                    }
+                    for agent_id, status in self.coordinator.statuses.items()
+                ]
+
+        return list(self._run(snapshot()))
+
     def steer(self, agent_id: str, message: str) -> bool:
         from strix.interface.tui.backend.messages import send_user_message_to_agent
 
@@ -175,6 +193,8 @@ def _make_handler(server: ScanControlServer) -> type[BaseHTTPRequestHandler]:
             try:
                 if self.path == "/approvals":
                     self._send(HTTPStatus.OK, server.approvals())
+                elif self.path == "/agents":
+                    self._send(HTTPStatus.OK, {"agents": server.agents()})
                 elif self.path == "/ping":
                     self._send(HTTPStatus.OK, {"ok": True, "pid": os.getpid()})
                 else:

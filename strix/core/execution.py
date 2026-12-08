@@ -288,10 +288,13 @@ async def _run_agent_loop(
     event_sink: StreamEventSink | None,
     hooks: RunHooks[dict[str, Any]] | None,
 ) -> RunResultBase | None:
+    # A steerable autonomous run has a human attached through the web control
+    # channel: interrupt the current turn so a message lands on the agent it was
+    # addressed to, root or sub-agent, instead of waiting out the turn.
     await coordinator.attach_runtime(
         agent_id,
         session=session,
-        interrupt_on_message=interactive,
+        interrupt_on_message=interactive or coordinator.steerable,
         resumable=interactive,
     )
     result: RunResultBase | None = None
@@ -331,7 +334,18 @@ async def _run_agent_loop(
             )
 
     if not interactive:
-        return result
+        return await _follow_user_redirects(
+            agent,
+            coordinator,
+            agent_id,
+            result=result,
+            run_config=run_config,
+            context=context,
+            max_turns=max_turns,
+            session=session,
+            event_sink=event_sink,
+            hooks=hooks,
+        )
 
     while True:
         timeout = await _plain_waiting_timeout(coordinator, agent_id)
@@ -391,6 +405,45 @@ async def _run_agent_loop(
                 event_sink=event_sink,
                 hooks=hooks,
             )
+
+
+async def _follow_user_redirects(
+    agent: Any,
+    coordinator: AgentCoordinator,
+    agent_id: str,
+    *,
+    result: RunResultBase | None,
+    run_config: RunConfig,
+    context: dict[str, Any],
+    max_turns: int,
+    session: Session | None,
+    event_sink: StreamEventSink | None,
+    hooks: RunHooks[dict[str, Any]] | None,
+) -> RunResultBase | None:
+    """Keep an autonomous agent going while a human keeps redirecting it.
+
+    Autonomous runs have no message loop, so a steering message parks the agent
+    and would otherwise end it. Drain the message and run on; the agent still
+    settles only on its own lifecycle tool.
+    """
+    while await coordinator.take_user_redirect(agent_id):
+        logger.info("agent %s resuming on a user message", agent_id)
+        await coordinator.consume_pending(agent_id)
+        with contextlib.suppress(BudgetPausedError):
+            result = await _run_until_lifecycle(
+                agent,
+                coordinator,
+                agent_id,
+                initial_input=[],
+                run_config=run_config,
+                context=context,
+                max_turns=max_turns,
+                session=session,
+                interactive=False,
+                event_sink=event_sink,
+                hooks=hooks,
+            )
+    return result
 
 
 async def spawn_child_agent(

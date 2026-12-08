@@ -33,6 +33,7 @@ import {
   fetchRuns,
   fetchTranscript,
   fetchVulnerabilities,
+  hideIssue,
   forgetAuth,
   parseMcpConnectionStatus,
   runWebInfo,
@@ -475,10 +476,12 @@ export default function App() {
             )
           )}
 
-          {/* Keyed wrapper: re-mounts on every view / finding / run change so the
-              page-in transition replays. */}
+          {/* Keyed wrapper: re-mounts so the page-in transition replays. In the
+              web UI the tabs are one workspace over a single scan, so only a
+              change of scan replays it -- keying on the view made every tab
+              click flash the whole pane. */}
           <div
-            key={`${activeRun ?? "launched"}:${view}:${selectedId ?? ""}`}
+            key={web ? (activeRun ?? "launched") : `${activeRun ?? "launched"}:${view}:${selectedId ?? ""}`}
             className="animate-page-in space-y-6"
           >
           {view === "launch" && web ? (
@@ -558,6 +561,7 @@ export default function App() {
                   onChanged={onRunChanged}
                   onOpenLog={() => userSetView("log")}
                   onDeleted={onRunDeleted}
+                  onOpenRun={openRunFromList}
                 />
               )}
               <ActionApprovalBanner />
@@ -612,13 +616,20 @@ export default function App() {
                   >
                     <ArrowLeft className="w-4 h-4" /> Back to all findings
                   </button>
-                  <VulnerabilityDetail vulnerability={selected} />
+                  <VulnerabilityDetail
+                    vulnerability={selected}
+                    run={shownRunName}
+                    onTriaged={() => setReloadKey((k) => k + 1)}
+                    onOpenRun={openRunFromList}
+                  />
                 </div>
               ) : (
                 <FindingsList
                   vulnerabilities={run.vulnerabilities}
                   finished={run.finished}
                   onSelect={(id) => setSelectedId(id)}
+                  run={shownRunName}
+                  onChanged={() => setReloadKey((k) => k + 1)}
                 />
               )}
             </>
@@ -755,15 +766,68 @@ function FindingsList({
   vulnerabilities,
   finished,
   onSelect,
+  run,
+  onChanged,
 }: {
   vulnerabilities: Vulnerability[];
   finished: boolean;
   onSelect: (id: string) => void;
+  run?: string | null;
+  onChanged?: () => void;
 }) {
   const { web } = useWebMode();
+  // Findings the operator dismissed, fetched only when they ask to see them.
+  const [hidden, setHidden] = useState<Vulnerability[] | null>(null);
+  const [loadingHidden, setLoadingHidden] = useState(false);
+  const showHidden = async () => {
+    setLoadingHidden(true);
+    try {
+      const all = await fetchVulnerabilities(null, run ?? null, { includeHidden: true });
+      setHidden(all.filter((v) => v.web?.hidden));
+    } catch {
+      setHidden([]);
+    }
+    setLoadingHidden(false);
+  };
   const sorted = [...vulnerabilities].sort(
     (a, b) => SEVERITY_ORDER.indexOf(a.severity) - SEVERITY_ORDER.indexOf(b.severity)
   );
+  const hiddenPanel = web ? (
+    <div className="pt-2">
+      {hidden === null ? (
+        <button
+          onClick={() => void showHidden()}
+          className="text-xs text-[#666] transition-colors hover:text-white"
+        >
+          {loadingHidden ? "Loading…" : "Show dismissed findings"}
+        </button>
+      ) : hidden.length === 0 ? (
+        <p className="text-xs text-[#666]">Nothing dismissed in this run.</p>
+      ) : (
+        <div className="space-y-2">
+          <p className="text-xs font-medium text-[#999]">Dismissed ({hidden.length})</p>
+          {hidden.map((v) => (
+            <div
+              key={v.id}
+              className="flex items-center gap-3 rounded-lg border border-[#1d1d1d] px-4 py-2.5 opacity-70"
+            >
+              <span className="min-w-0 flex-1 truncate text-sm text-[#bbb]">{v.title}</span>
+              <button
+                onClick={async () => {
+                  await hideIssue(run ?? null, v.id, false);
+                  setHidden((list) => (list ?? []).filter((h) => h.id !== v.id));
+                  onChanged?.();
+                }}
+                className="flex-shrink-0 text-xs text-[#888] transition-colors hover:text-white"
+              >
+                Restore
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  ) : null;
   if (sorted.length === 0) {
     return (
       <div className="space-y-4">
@@ -785,6 +849,7 @@ function FindingsList({
             />
           </div>
         )}
+        {hiddenPanel}
       </div>
     );
   }
@@ -803,6 +868,11 @@ function FindingsList({
               <span className="block text-xs text-[#666] font-mono truncate">{v.target}</span>
             )}
           </span>
+          {v.triage_status && v.triage_status !== "open" && (
+            <span className="flex-shrink-0 rounded-full border border-[#333] px-2 py-0.5 text-[11px] capitalize text-[#aaa]">
+              {v.triage_status.replace("_", " ")}
+            </span>
+          )}
           <span
             className={`text-xs font-semibold px-2 py-0.5 rounded-full border capitalize ${SEVERITY_COLORS[v.severity]}`}
           >
@@ -810,6 +880,7 @@ function FindingsList({
           </span>
         </button>
       ))}
+      {hiddenPanel}
     </div>
   );
 }

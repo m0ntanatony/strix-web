@@ -38,8 +38,9 @@ from strix.interface.viewer.transcript import (
     read_report_markdown,
     read_run_summary,
     read_vulnerabilities,
+    severity_counts,
 )
-from strix.interface.web import extensions, settings_store
+from strix.interface.web import extensions, issues, settings_store
 from strix.interface.web.auth import SESSION_COOKIE, SESSION_TTL_SECONDS, WebAuth
 from strix.interface.web.control import ControlUnavailableError, call_control, read_control
 from strix.interface.web.jobs import JobManager, LaunchError, LaunchRequest, valid_run_name
@@ -140,9 +141,15 @@ class WebState:
         for run_dir in self.run_dirs():
             entry = run_list_entry(run_dir)
             activity = self.run_activity(run_dir, read_run_summary(run_dir))
-            request = (activity["job"] or {}).get("request") or {}
+            # Counts the operator sees in the list must match the Issues tab:
+            # both honour their edits and dismissals.
+            overlay = issues.read_overlay(self.data_dir, run_dir.name)
+            if overlay["edits"] or overlay["hidden"]:
+                entry["severity_counts"] = severity_counts(
+                    issues.apply_overlay(read_vulnerabilities(run_dir), overlay)
+                )
             entry.update(
-                title=request.get("title"),
+                title=(activity["job"] or {}).get("title"),
                 finished=activity["finished"],
                 status=activity["status"],
                 active=activity["active"],
@@ -335,7 +342,7 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                     {"log": state.jobs.read_log(name), "job": state.jobs.job_status(name)},
                 )
             elif path in {"/api/run", "/api/vulnerabilities", "/api/report", "/api/transcript",
-                          "/api/approvals", "/api/report/download"}:  # fmt: skip
+                          "/api/approvals", "/api/agents", "/api/report/download"}:  # fmt: skip
                 self._get_run_scoped(path, query)
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown endpoint"})
@@ -348,7 +355,14 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
             if path == "/api/run":
                 self._send_json(HTTPStatus.OK, state.summary_payload(run_dir))
             elif path == "/api/vulnerabilities":
-                self._send_json(HTTPStatus.OK, read_vulnerabilities(run_dir))
+                # Operator edits live outside the scan's own file; merge them in.
+                overlay = issues.read_overlay(state.data_dir, run_dir.name)
+                findings = issues.apply_overlay(
+                    read_vulnerabilities(run_dir),
+                    overlay,
+                    include_hidden=(query.get("hidden") or [""])[0] == "1",
+                )
+                self._send_json(HTTPStatus.OK, findings)
             elif path == "/api/report":
                 self._send_json(HTTPStatus.OK, {"markdown": read_report_markdown(run_dir)})
             elif path == "/api/transcript":
@@ -359,6 +373,14 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 except ControlUnavailableError:
                     payload = {}
                 self._send_json(HTTPStatus.OK, {"pending": [], "can_decide": False, **payload})
+            elif path == "/api/agents":
+                # The live roster, so the UI offers every agent a message can
+                # still reach -- not only the ones mid-turn.
+                try:
+                    agents = call_control(run_dir, "/agents", timeout=6)
+                except ControlUnavailableError:
+                    agents = {"agents": []}
+                self._send_json(HTTPStatus.OK, {"live": bool(agents.get("agents")), **agents})
             else:
                 self._download(run_dir, (query.get("format") or ["pdf"])[0])
 
@@ -454,10 +476,13 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                     return
                 self._send_json(HTTPStatus.OK, {"ok": True, "run": name})
-            elif path in {"/api/scans/stop", "/api/scans/resume", "/api/scans/delete"}:
+            elif path in {"/api/scans/stop", "/api/scans/resume", "/api/scans/delete",
+                          "/api/scans/retry", "/api/scans/rename"}:  # fmt: skip
                 self._scan_action(path.rsplit("/", 1)[1], body)
             elif path in {"/api/agents/steer", "/api/agents/stop", "/api/approvals/decide"}:
                 self._control_action(path, body)
+            elif path in {"/api/issues/update", "/api/issues/hide", "/api/issues/follow-up"}:
+                self._issue_action(path.rsplit("/", 1)[1], body)
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown endpoint"})
 
@@ -503,12 +528,17 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
             if not valid_run_name(name):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid run"})
                 return
+            result: dict[str, Any] = {"ok": True}
             try:
                 if action == "stop":
                     ok = state.jobs.stop(name)
                     if not ok:
                         self._send_json(HTTPStatus.CONFLICT, {"error": "This run is not active."})
                         return
+                elif action == "retry":
+                    result["run"] = state.jobs.retry(name)
+                elif action == "rename":
+                    state.jobs.rename(name, str(body.get("title") or ""))
                 elif action == "resume":
                     budget = body.get("max_budget_usd")
                     state.jobs.resume(
@@ -523,7 +553,63 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
             except (TypeError, ValueError):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid parameters"})
                 return
-            self._send_json(HTTPStatus.OK, {"ok": True})
+            self._send_json(HTTPStatus.OK, result)
+
+        def _issue_action(self, action: str, body: dict[str, Any]) -> None:
+            run_dir = state.resolve_run(str(body.get("run") or "") or None)
+            if run_dir is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown run"})
+                return
+            run = run_dir.name
+            issue_id = str(body.get("id") or "")
+            try:
+                if action == "update":
+                    changes = body.get("changes")
+                    if not isinstance(changes, dict):
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST, {"error": "changes must be an object"}
+                        )
+                        return
+                    edit = issues.update_issue(state.data_dir, run, issue_id, changes)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "edit": edit})
+                elif action == "hide":
+                    issues.set_hidden(
+                        state.data_dir, run, issue_id, hidden=bool(body.get("hidden", True))
+                    )
+                    self._send_json(HTTPStatus.OK, {"ok": True})
+                else:
+                    self._send_json(HTTPStatus.OK, self._follow_up(run_dir, issue_id, body))
+            except issues.IssueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            except LaunchError as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+
+        def _follow_up(
+            self, run_dir: Path, issue_id: str, body: dict[str, Any]
+        ) -> dict[str, Any]:
+            """Start a scan that retests or escalates one finding of this run."""
+            run = run_dir.name
+            overlay = issues.read_overlay(state.data_dir, run)
+            findings = issues.apply_overlay(
+                read_vulnerabilities(run_dir), overlay, include_hidden=True
+            )
+            finding = issues.find_issue(findings, issue_id)
+            if finding is None:
+                raise issues.IssueError("Unknown finding.")
+            kind = str(body.get("kind") or "")
+            request = issues.build_follow_up(
+                kind, finding, state.jobs.original_request(run)
+            )
+            extra = str(body.get("instruction") or "").strip()
+            if extra:
+                request.instruction = f"{request.instruction}\n\nOPERATOR NOTE:\n{extra}"
+            name = state.jobs.launch(
+                request, follow_up={"of": run, "issue": issue_id, "kind": kind}
+            )
+            issues.record_follow_up(
+                state.data_dir, run, issue_id, issues.follow_up_entry(kind, name)
+            )
+            return {"ok": True, "run": name}
 
         def _control_action(self, path: str, body: dict[str, Any]) -> None:
             run_dir = state.resolve_run(str(body.get("run") or "") or None)

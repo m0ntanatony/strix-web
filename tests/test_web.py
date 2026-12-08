@@ -15,9 +15,10 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from strix.config import loader
+from strix.core.agents import AgentCoordinator
 from strix.interface.scan_setup import _requested_run_name
+from strix.interface.web import issues, settings_store
 from strix.interface.web import scope as scope_module
-from strix.interface.web import settings_store
 from strix.interface.web.auth import WebAuth, hash_password
 from strix.interface.web.control import (
     ControlUnavailableError,
@@ -422,7 +423,15 @@ class _FakeGuard:
 
 
 class _FakeCoordinator:
+    _lock = asyncio.Lock()
+
+    def _unreachable_locked(self, agent_id: str) -> bool:
+        return self.statuses.get(agent_id) == "completed" and agent_id not in self.runtimes
+
     def __init__(self) -> None:
+        self.names: dict[str, str] = {}
+        self.parent_of: dict[str, str | None] = {}
+        self.runtimes: dict[str, Any] = {}
         self.statuses = {"root": "running", "done": "completed"}
         self.action_approvals = _FakeGuard()
         self.sent: list[tuple[str, dict[str, Any]]] = []
@@ -665,3 +674,217 @@ def test_launch_request_title_and_mcp_servers() -> None:
     assert request.public()["title"] == "Acme BB"
     with pytest.raises(LaunchError):
         LaunchRequest.from_payload({"targets": ["a.com"], "mcp_servers": ["bad name"]})
+
+
+# -- steering sub-agents in an autonomous run -----------------------------------
+
+
+def test_steerable_run_interrupts_and_resumes_any_agent() -> None:
+    """A web-attached headless scan must deliver a message to a sub-agent.
+
+    Autonomous runs have no message loop, so without ``steerable`` a steer
+    parks the agent and ends it. ``take_user_redirect`` is what the driver
+    loops on to pick the message up instead.
+    """
+    async def scenario() -> None:
+        coordinator = AgentCoordinator()
+        coordinator.steerable = True
+        await coordinator.register("root", "strix", None)
+        await coordinator.register("child", "recon", "root")
+        # Autonomous: interrupt_on_message follows ``steerable``, not interactive.
+        await coordinator.attach_runtime(
+            "child", interrupt_on_message=coordinator.steerable, resumable=False
+        )
+        assert coordinator.runtimes["child"].interrupt_on_message is True
+
+        assert await coordinator.send("child", {"from": "user", "content": "test /admin"})
+        assert coordinator.statuses["child"] == "waiting"
+        assert await coordinator.take_user_redirect("child") is True
+        # The root was not addressed, so nothing is waiting for it.
+        assert await coordinator.take_user_redirect("root") is False
+
+        count, items = await coordinator.consume_pending("child", include_items=True)
+        assert count == 1
+        assert "test /admin" in json.dumps(items)
+        # Drained: the driver stops looping and the agent runs on.
+        assert await coordinator.take_user_redirect("child") is False
+
+        # A peer message is not a human redirect and must not revive an agent.
+        await coordinator.send("child", {"from": "root", "content": "status?"})
+        assert await coordinator.take_user_redirect("child") is False
+
+    asyncio.run(scenario())
+
+
+def test_control_channel_lists_every_agent_for_steering(
+    scan_loop: asyncio.AbstractEventLoop, tmp_path: Path
+) -> None:
+    coordinator = _FakeCoordinator()
+    coordinator.names = {"root": "strix", "done": "scribe"}
+    coordinator.parent_of = {"root": None, "done": "root"}
+    coordinator.runtimes = {}
+    server = ScanControlServer(tmp_path, coordinator, scan_loop)
+    listed = {a["agent_id"]: a for a in server.agents()}
+    assert listed["root"]["status"] == "running"
+    assert listed["root"]["reachable"] is True
+    assert listed["done"]["parent_id"] == "root"
+
+
+# -- scan retry / rename --------------------------------------------------------
+
+
+def test_retry_relaunches_a_failed_scan(web: tuple[Client, WebState]) -> None:
+    client, state = web
+    client.login()
+    status, body = client.post("/api/scans", {"targets": ["https://example.com"], "title": "Acme"})
+    assert status == 200, body
+    first = body["run"]
+    _wait(lambda: state.jobs.is_active(first))
+    assert client.post("/api/scans/retry", {"run": first})[0] == 409  # still running
+    assert client.post("/api/scans/stop", {"run": first})[0] == 200
+    _wait(lambda: not state.jobs.is_active(first))
+
+    status, body = client.post("/api/scans/retry", {"run": first})
+    assert status == 200, body
+    second = body["run"]
+    assert second != first
+    job = state.jobs.read_job(second)
+    assert job["retry_of"] == first
+    # The retry keeps every launch parameter, including the display title.
+    assert job["request"]["targets"] == ["https://example.com"]
+    assert job["request"]["title"] == "Acme"
+    _wait(lambda: state.jobs.is_active(second))
+    client.post("/api/scans/stop", {"run": second})
+    _wait(lambda: not state.jobs.is_active(second))
+
+
+def test_rename_shows_in_the_run_list(web: tuple[Client, WebState]) -> None:
+    client, state = web
+    client.login()
+    _make_run(state.data_dir, "cli_run")
+    assert (
+        client.post("/api/scans/rename", {"run": "cli_run", "title": "  Acme  bounty "})[0] == 200
+    )
+    entry = next(r for r in client.get("/api/runs")[1]["runs"] if r["name"] == "cli_run")
+    assert entry["title"] == "Acme bounty"
+    assert client.post("/api/scans/rename", {"run": "../etc", "title": "x"})[0] == 400
+
+
+# -- issue editing and follow-up scans ------------------------------------------
+
+
+def test_issue_edits_overlay_the_scan_findings(web: tuple[Client, WebState]) -> None:
+    client, state = web
+    client.login()
+    _make_run(state.data_dir, "r1")
+
+    status, body = client.post(
+        "/api/issues/update",
+        {
+            "run": "r1",
+            "id": "v1",
+            "changes": {
+                "severity": "critical",
+                "status": "confirmed",
+                "note": "Chained to admin takeover.",
+            },
+        },
+    )
+    assert status == 200, body
+
+    found = client.get("/api/vulnerabilities?run=r1")[1]
+    assert found[0]["severity"] == "critical"
+    assert found[0]["web"]["original"]["severity"] == "high"
+    assert found[0]["web"]["edited"] is True
+    # The scan's own file is never rewritten.
+    on_disk = json.loads(
+        (state.data_dir / "strix_runs" / "r1" / "vulnerabilities.json").read_text()
+    )
+    assert on_disk[0]["severity"] == "high"
+
+    assert (
+        client.post(
+            "/api/issues/update", {"run": "r1", "id": "v1", "changes": {"severity": "spicy"}}
+        )[0]
+        == 400
+    )
+
+    assert client.post("/api/issues/hide", {"run": "r1", "id": "v1"})[0] == 200
+    assert client.get("/api/vulnerabilities?run=r1")[1] == []
+    assert client.post("/api/issues/hide", {"run": "r1", "id": "v1", "hidden": False})[0] == 200
+    assert len(client.get("/api/vulnerabilities?run=r1")[1]) == 1
+
+
+def test_follow_up_scan_inherits_scope_and_links_back(web: tuple[Client, WebState]) -> None:
+    client, state = web
+    client.login()
+    _make_run(state.data_dir, "r1")
+    # A run the web UI started: its launch parameters carry the program scope.
+    state.jobs._update_job(
+        "r1",
+        run_name="r1",
+        state="exited",
+        request={
+            "targets": ["https://example.com"],
+            "instruction": "OUT OF SCOPE: blog.example.com",
+            "scan_mode": "deep",
+            "skills": ["vulnerabilities/xss"],
+        },
+    )
+
+    status, body = client.post(
+        "/api/issues/follow-up", {"run": "r1", "id": "v1", "kind": "escalate"}
+    )
+    assert status == 200, body
+    child = body["run"]
+    request = state.jobs.read_job(child)["request"]
+    assert request["targets"] == ["https://example.com"]
+    assert request["skills"] == ["vulnerabilities/xss"]
+    assert "OUT OF SCOPE: blog.example.com" in request["instruction"]
+    assert "XSS" in request["instruction"]
+    assert request["title"].startswith("Escalate:")
+    assert state.jobs.read_job(child)["follow_up"] == {
+        "of": "r1",
+        "issue": "v1",
+        "kind": "escalate",
+    }
+    # The finding records the follow-up so the UI can link to it.
+    edits = issues.read_overlay(state.data_dir, "r1")["edits"]
+    assert edits["v1"]["follow_ups"][0]["run"] == child
+
+    assert client.post("/api/issues/follow-up", {"run": "r1", "id": "v1", "kind": "nope"})[0] == 400
+    assert (
+        client.post("/api/issues/follow-up", {"run": "r1", "id": "zz", "kind": "retest"})[0] == 400
+    )
+    _wait(lambda: state.jobs.is_active(child))
+    client.post("/api/scans/stop", {"run": child})
+    _wait(lambda: not state.jobs.is_active(child))
+
+
+def test_follow_up_needs_a_web_started_run(web: tuple[Client, WebState]) -> None:
+    client, state = web
+    client.login()
+    _make_run(state.data_dir, "cli_only")
+    status, body = client.post(
+        "/api/issues/follow-up", {"run": "cli_only", "id": "v1", "kind": "retest"}
+    )
+    assert status == 400
+    assert "web UI" in body["error"]
+
+
+def test_run_list_counts_follow_issue_edits(web: tuple[Client, WebState]) -> None:
+    client, state = web
+    client.login()
+    _make_run(state.data_dir, "r2")
+    before = next(r for r in client.get("/api/runs")[1]["runs"] if r["name"] == "r2")
+    assert before["severity_counts"]["high"] == 1
+
+    client.post(
+        "/api/issues/update", {"run": "r2", "id": "v1", "changes": {"severity": "critical"}}
+    )
+    after = next(r for r in client.get("/api/runs")[1]["runs"] if r["name"] == "r2")
+    assert after["severity_counts"] == {**before["severity_counts"], "high": 0, "critical": 1}
+
+    client.post("/api/issues/hide", {"run": "r2", "id": "v1"})
+    emptied = next(r for r in client.get("/api/runs")[1]["runs"] if r["name"] == "r2")
+    assert emptied["severity_counts"]["critical"] == 0

@@ -7,11 +7,16 @@ import {
   useState,
 } from "react";
 import { ArrowUp, ChevronDown, ChevronUp, Loader2, Sparkles } from "lucide-react";
-import { steerAgent, type TranscriptAgent } from "@/data/serverSource";
+import { fetchLiveAgents, steerAgent, type LiveAgent, type TranscriptAgent } from "@/data/serverSource";
+import { useWebMode } from "@/lib/web-mode";
 import { track } from "@/lib/cta";
 import { cn } from "@/lib/utils";
 
 const ROOT_TARGET_VALUE = "__root__";
+
+// Statuses whose mailbox is still read; used when the scan's live roster is
+// unavailable and only the transcript snapshot is known.
+const STEERABLE_STATUSES = new Set(["running", "waiting", "budget_paused"]);
 
 interface ScanPromptComposerProps {
   /** All agents in the run; used to resolve the root and running children. */
@@ -53,11 +58,38 @@ export function ScanPromptComposer({
     [agents]
   );
 
-  // Multi-agent dropdown options: running child agents plus Root (added in JSX).
-  const targetOptions = useMemo(
-    () => agents.filter((a) => a.parent_id && a.status === "running"),
-    [agents]
-  );
+  // The scan's own roster (web UI). Sub-agents spend most of their life
+  // "waiting" (on tools, on their children), and a message still reaches them
+  // then, so offer every agent the scan says is reachable -- not only the ones
+  // mid-turn, which left Root as the only choice.
+  const { web } = useWebMode();
+  const [live, setLive] = useState<LiveAgent[] | null>(null);
+  useEffect(() => {
+    if (!web || isModal) return;
+    let cancelled = false;
+    const load = () =>
+      fetchLiveAgents()
+        .then((list) => !cancelled && setLive(list))
+        .catch(() => undefined);
+    void load();
+    const id = setInterval(load, 4000);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, [web, isModal]);
+
+  // Multi-agent dropdown options: every reachable sub-agent plus Root (added in JSX).
+  const targetOptions = useMemo(() => {
+    if (live && live.length > 0) {
+      return live
+        .filter((a) => a.parent_id && a.reachable)
+        .map((a) => ({ id: a.agent_id, name: a.name, status: a.status }));
+    }
+    return agents
+      .filter((a) => a.parent_id && STEERABLE_STATUSES.has(String(a.status)))
+      .map((a) => ({ id: a.id, name: a.name, status: String(a.status) }));
+  }, [agents, live]);
 
   // Selected target for the multi-agent variant. ROOT sentinel by default.
   const [selectedTarget, setSelectedTarget] = useState<string>(ROOT_TARGET_VALUE);
@@ -88,12 +120,12 @@ export function ScanPromptComposer({
         targetName: "Root agent",
       };
     }
-    const agent = agents.find((a) => a.id === selectedTarget) ?? null;
+    const option = targetOptions.find((a) => a.id === selectedTarget) ?? null;
     return {
-      targetId: agent?.id ?? rootAgent?.id ?? null,
-      targetName: agent?.name ?? "Root agent",
+      targetId: option?.id ?? rootAgent?.id ?? null,
+      targetName: option?.name ?? "Root agent",
     };
-  }, [agents, fixedAgentId, isModal, rootAgent, selectedTarget]);
+  }, [agents, fixedAgentId, isModal, rootAgent, selectedTarget, targetOptions]);
 
   const empty = value.trim().length === 0;
 
@@ -196,7 +228,7 @@ export function ScanPromptComposer({
                 </button>
                 {menuOpen && (
                   <div
-                    className="absolute right-0 z-10 mt-1 min-w-[160px] overflow-hidden rounded-lg border border-[#333] bg-[#0a0a0a] py-1 shadow-xl"
+                    className="absolute right-0 z-10 mt-1 max-h-72 min-w-[220px] overflow-y-auto rounded-lg border border-[#333] bg-[#0a0a0a] py-1 shadow-xl"
                     role="listbox"
                   >
                     <TargetMenuItem
@@ -207,10 +239,13 @@ export function ScanPromptComposer({
                         setMenuOpen(false);
                       }}
                     />
+                    {targetOptions.length === 0 && (
+                      <p className="px-3 py-1.5 text-[11px] text-[#666]">No sub-agents are running.</p>
+                    )}
                     {targetOptions.map((option) => (
                       <TargetMenuItem
                         key={option.id}
-                        label={option.name}
+                        label={`${option.name} · ${option.status}`}
                         active={selectedTarget === option.id}
                         onSelect={() => {
                           setSelectedTarget(option.id);

@@ -141,6 +141,18 @@ export interface Vulnerability {
   fix_pr_eligible?: boolean;
   fix_pr_reason?: string | null;
   fix_pr_url?: string | null;
+  /** Web UI only: operator edits layered over what the scan reported. */
+  web?: {
+    edited: boolean;
+    hidden?: boolean;
+    edited_at: string | null;
+    original: Record<string, unknown>;
+    follow_ups: { kind: string; run: string; started_at: string }[];
+  } | null;
+  /** Web UI only: the operator's triage note. */
+  note?: string | null;
+  /** Web UI only: the operator's triage status, verbatim. */
+  triage_status?: string | null;
 }
 
 export interface VulnerabilityFilters {

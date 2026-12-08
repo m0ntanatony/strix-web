@@ -196,7 +196,11 @@ function parseOneVulnerability(
         ? (cweRaw.filter((c) => typeof c === "string" && c) as string[])
         : null;
 
-  const status: VulnerabilityStatus = "open";
+  const edited = asStringOrNull(raw.status);
+  // The scan itself has no notion of triage state, so anything here came from
+  // the operator; only the viewer's own vocabulary is kept.
+  const status: VulnerabilityStatus =
+    edited === "fixed" ? "fixed" : edited === "in_progress" ? "in_progress" : "open";
 
   return {
     ...emptyVulnerabilityDefaults(),
@@ -226,6 +230,10 @@ function parseOneVulnerability(
     assumptions: asStringOrNull(raw.assumptions),
     fix_effort: (asStringOrNull(raw.fix_effort) as Vulnerability["fix_effort"]) ?? null,
     cvss_breakdown: (raw.cvss_breakdown as Vulnerability["cvss_breakdown"]) ?? null,
+    // Web UI: operator edits the server merged into the scan's own finding.
+    web: (raw.web as Vulnerability["web"]) ?? null,
+    note: asStringOrNull(raw.note),
+    triage_status: edited,
   };
 }
 

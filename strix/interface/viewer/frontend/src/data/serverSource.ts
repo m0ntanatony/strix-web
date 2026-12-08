@@ -155,9 +155,12 @@ export async function fetchRunSummary(runName?: string | null): Promise<{
 
 export async function fetchVulnerabilities(
   runId: string | null,
-  runName?: string | null
+  runName?: string | null,
+  options?: { includeHidden?: boolean }
 ): Promise<Vulnerability[]> {
-  const arr = await getJson("/api/vulnerabilities" + runQuery(runName));
+  const query = runQuery(runName);
+  const hidden = options?.includeHidden ? (query ? "&hidden=1" : "?hidden=1") : "";
+  const arr = await getJson("/api/vulnerabilities" + query + hidden);
   return parseVulnerabilitiesJson(JSON.stringify(arr), runId);
 }
 
@@ -428,6 +431,15 @@ export async function resumeScan(run: string, maxBudgetUsd?: number | null): Pro
   );
 }
 
+/** Run the same scan again from scratch; resolves to the new run's name. */
+export async function retryScan(run: string): Promise<ActionResult> {
+  return toResult(await postJson("/api/scans/retry", { run }), "retry_failed");
+}
+
+export async function renameScan(run: string, title: string): Promise<ActionResult> {
+  return toResult(await postJson("/api/scans/rename", { run, title }), "rename_failed");
+}
+
 export async function deleteScan(run: string): Promise<ActionResult> {
   return toResult(await postJson("/api/scans/delete", { run }), "delete_failed");
 }
@@ -443,6 +455,12 @@ export interface JobStatus {
   started_at: string | null;
   ended_at: string | null;
   request: Record<string, unknown> | null;
+  /** Display title: a rename, else the one given at launch. */
+  title: string | null;
+  /** Set when this run retests or escalates a finding of another run. */
+  follow_up: { of: string; issue: string; kind: string } | null;
+  /** Set when this run is a re-run of another. */
+  retry_of: string | null;
   has_log: boolean;
 }
 
@@ -603,4 +621,94 @@ export async function saveSkill(category: string, name: string, content: string)
 
 export async function deleteSkill(id: string): Promise<ActionResult> {
   return toResult(await postJson("/api/skills/delete", { id }), "delete_failed");
+}
+
+// -- live agent roster (web UI) ---------------------------------------------------
+
+export interface LiveAgent {
+  agent_id: string;
+  name: string;
+  parent_id: string | null;
+  status: string;
+  /** False once no loop will ever read this agent's mailbox. */
+  reachable: boolean;
+}
+
+/**
+ * GET /api/agents. The scan's own view of its agents, so steering can offer
+ * every agent a message still reaches -- not only the ones mid-turn. Empty
+ * when the scan is not live.
+ */
+export async function fetchLiveAgents(runName?: string | null): Promise<LiveAgent[]> {
+  const obj = (await getJson("/api/agents" + runQuery(runName ?? currentRunName))) as {
+    agents?: LiveAgent[];
+  };
+  return Array.isArray(obj?.agents) ? obj.agents : [];
+}
+
+// -- issue triage -----------------------------------------------------------------
+
+export const ISSUE_STATUSES = [
+  "open",
+  "confirmed",
+  "retesting",
+  "fixed",
+  "duplicate",
+  "false_positive",
+  "accepted",
+] as const;
+export type IssueStatus = (typeof ISSUE_STATUSES)[number];
+
+export const ISSUE_STATUS_LABELS: Record<IssueStatus, string> = {
+  open: "Open",
+  confirmed: "Confirmed",
+  retesting: "Retesting",
+  fixed: "Fixed",
+  duplicate: "Duplicate",
+  false_positive: "False positive",
+  accepted: "Accepted risk",
+};
+
+/** Operator edits layered over what the scan reported, served with each finding. */
+export interface IssueOverlay {
+  edited: boolean;
+  edited_at: string | null;
+  original: Record<string, unknown>;
+  follow_ups: { kind: string; run: string; started_at: string }[];
+}
+
+export interface IssueChanges {
+  severity?: string;
+  status?: IssueStatus;
+  title?: string;
+  note?: string;
+}
+
+export async function updateIssue(
+  run: string | null,
+  id: string,
+  changes: IssueChanges
+): Promise<ActionResult> {
+  return toResult(await postJson("/api/issues/update", { run, id, changes }), "update_failed");
+}
+
+export async function hideIssue(
+  run: string | null,
+  id: string,
+  hidden: boolean
+): Promise<ActionResult> {
+  return toResult(await postJson("/api/issues/hide", { run, id, hidden }), "hide_failed");
+}
+
+/** Start a scan that retests or escalates one finding; resolves to its run name. */
+export async function followUpIssue(
+  run: string | null,
+  id: string,
+  kind: "retest" | "escalate",
+  instruction?: string
+): Promise<ActionResult> {
+  return toResult(
+    await postJson("/api/issues/follow-up", { run, id, kind, instruction }),
+    "follow_up_failed"
+  );
 }
