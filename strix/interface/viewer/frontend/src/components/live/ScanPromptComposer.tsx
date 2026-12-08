@@ -27,6 +27,11 @@ interface ScanPromptComposerProps {
    * multi-agent graph variant.
    */
   fixedAgentId?: string;
+  /**
+   * Web UI: the scan is not running. The message becomes the instruction it
+   * resumes with, which only the root agent can receive.
+   */
+  offline?: boolean;
   className?: string;
 }
 
@@ -41,6 +46,7 @@ interface ScanPromptComposerProps {
 export function ScanPromptComposer({
   agents,
   fixedAgentId,
+  offline = false,
   className,
 }: ScanPromptComposerProps) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -65,7 +71,7 @@ export function ScanPromptComposer({
   const { web } = useWebMode();
   const [live, setLive] = useState<LiveAgent[] | null>(null);
   useEffect(() => {
-    if (!web || isModal) return;
+    if (!web || isModal || offline) return;
     let cancelled = false;
     const load = () =>
       fetchLiveAgents()
@@ -77,7 +83,7 @@ export function ScanPromptComposer({
       cancelled = true;
       clearInterval(id);
     };
-  }, [web, isModal]);
+  }, [web, isModal, offline]);
 
   // Multi-agent dropdown options: every reachable sub-agent plus Root (added in JSX).
   const targetOptions = useMemo(() => {
@@ -114,6 +120,9 @@ export function ScanPromptComposer({
         targetName: agent?.name ?? "this agent",
       };
     }
+    if (offline) {
+      return { targetId: rootAgent?.id ?? null, targetName: "Root agent" };
+    }
     if (selectedTarget === ROOT_TARGET_VALUE) {
       return {
         targetId: rootAgent?.id ?? null,
@@ -125,7 +134,7 @@ export function ScanPromptComposer({
       targetId: option?.id ?? rootAgent?.id ?? null,
       targetName: option?.name ?? "Root agent",
     };
-  }, [agents, fixedAgentId, isModal, rootAgent, selectedTarget, targetOptions]);
+  }, [agents, fixedAgentId, isModal, offline, rootAgent, selectedTarget, targetOptions]);
 
   const empty = value.trim().length === 0;
 
@@ -160,7 +169,9 @@ export function ScanPromptComposer({
     setSending(false);
     if (res.ok) {
       setValue("");
-      setFeedback(`Sent to ${name}`);
+      setFeedback(
+        res.delivery === "resumed" ? "Sent — the scan is starting back up" : `Sent to ${name}`
+      );
       track("agent_steered");
     } else if (res.error === "not_delivered") {
       setFeedback("Could not reach that agent (it may have finished).");
@@ -183,7 +194,9 @@ export function ScanPromptComposer({
       >
         <div className="flex min-w-0 items-center gap-2">
           <Sparkles className="h-4 w-4 shrink-0 text-[#666]" />
-          <span className="truncate text-sm font-medium text-white">Guide the agent</span>
+          <span className="truncate text-sm font-medium text-white">
+            {offline ? "Give the scan another task" : "Guide the agent"}
+          </span>
         </div>
         <ChevronUp className="h-4 w-4 shrink-0 text-[#777]" />
       </button>
@@ -204,12 +217,14 @@ export function ScanPromptComposer({
             <Sparkles className="h-4 w-4 text-[#666]" />
             <p className="text-sm font-medium text-white">Live prompt</p>
           </div>
-          <p className="mt-0.5 text-xs text-[#777]">Connected</p>
+          <p className="mt-0.5 text-xs text-[#777]">
+            {offline ? "Not running — sending picks the scan back up" : "Connected"}
+          </p>
         </div>
         <div className="flex shrink-0 items-center gap-2">
-          {isModal ? (
+          {isModal || offline ? (
             <div className="rounded-full border border-white/[0.08] bg-white/[0.03] px-3 py-1 text-xs text-[#aaa]">
-              Target: <span className="text-white">{targetName}</span>
+              Target: <span className="text-white">{offline ? "Root agent" : targetName}</span>
             </div>
           ) : (
             <div className="flex items-center gap-1.5">
@@ -283,7 +298,11 @@ export function ScanPromptComposer({
               void handleSend();
             }
           }}
-          placeholder="Send a live prompt to the running pentest…"
+          placeholder={
+            offline
+              ? "Give the scan its next task; it starts back up to do it…"
+              : "Send a live prompt to the running pentest…"
+          }
           maxLength={4000}
           disabled={sending}
           className="block w-full resize-none border-0 bg-transparent p-0 text-[15px] leading-6 text-white placeholder:text-[#444] focus:outline-none disabled:opacity-60 max-h-[160px] overflow-y-auto"

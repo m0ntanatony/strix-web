@@ -514,20 +514,22 @@ def test_web_proxies_steering_to_live_scan(
         status, payload, _ = client.request(
             "/api/agents/steer", {"run": "live", "agent_id": "root", "message": "go"}
         )
-        assert (status, payload) == (200, {"ok": True})
+        assert status == 200
         _, approvals, _ = client.request("/api/approvals?run=live")
         assert approvals["pending"][0]["approval_id"] == "a1"
         status, _, _ = client.request(
             "/api/approvals/decide", {"run": "live", "approval_id": "a1", "approved": True}
         )
         assert status == 200
+        assert payload == {"ok": True, "delivery": "steered"}
     finally:
         server.stop()
+    # With the scan down, a message to a sub-agent has nothing to read it.
     status, payload, _ = client.request(
-        "/api/agents/steer", {"run": "live", "agent_id": "root", "message": "go"}
+        "/api/agents/steer", {"run": "live", "agent_id": "child", "message": "go"}
     )
     assert status == 409
-    assert payload["error"] == "steering_unavailable"
+    assert payload["error"] == "sub_agent_needs_a_running_scan"
 
 
 def test_scan_setup_honors_requested_run_name(
@@ -938,3 +940,45 @@ def test_follow_up_steers_a_live_scan_instead_of_resuming(
 
     thread = client.get("/api/vulnerabilities?run=live")[1][0]["web"]["activity"]
     assert thread[-1] == {**thread[-1], "kind": "task", "task": "retest", "delivery": "steered"}
+
+
+def test_message_to_a_stopped_scan_picks_it_back_up(web: tuple[Client, WebState]) -> None:
+    """The live prompt still works once a scan has finished.
+
+    There is no agent to steer, so the message becomes the instruction the run
+    resumes with -- the same route a follow-up on a finding takes.
+    """
+    client, state = web
+    run_dir = _make_run(state.data_dir, "done_run", status="completed")
+    (run_dir / ".state" / "agents.json").write_text(
+        json.dumps(
+            {
+                "statuses": {"root": "completed", "child": "completed"},
+                "names": {"root": "strix", "child": "recon"},
+                "parent_of": {"root": None, "child": "root"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    client.login()
+
+    status, body = client.post(
+        "/api/agents/steer",
+        {"run": "done_run", "agent_id": "root", "message": "Check the admin panel too."},
+    )
+    assert status == 200, body
+    assert body == {"ok": True, "delivery": "resumed"}
+
+    recorded = state.data_dir / "argv.json"
+    _wait(recorded.is_file)
+    argv = json.loads(recorded.read_text())
+    assert "--resume=done_run" in argv
+    assert "--instruction=Check the admin panel too." in argv
+
+    # Already running again: there is nothing to resume a second time.
+    again = client.post(
+        "/api/agents/steer", {"run": "done_run", "agent_id": "root", "message": "more"}
+    )
+    assert again[0] == 409
+    client.post("/api/scans/stop", {"run": "done_run"})
+    _wait(lambda: not state.jobs.is_active("done_run"))

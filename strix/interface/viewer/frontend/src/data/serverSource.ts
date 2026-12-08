@@ -289,7 +289,10 @@ export interface Capabilities {
   mode?: "viewer" | "web";
 }
 
-export type SteerResult = { ok: true } | { ok: false; error: string };
+/** ``delivery`` says how it got there: to a running scan, or by restarting it. */
+export type SteerResult =
+  | { ok: true; delivery: "steered" | "resumed" }
+  | { ok: false; error: string };
 
 /** GET /api/capabilities. can_steer is true only inside a live in-TUI scan. */
 export async function fetchCapabilities(): Promise<Capabilities> {
@@ -297,7 +300,11 @@ export async function fetchCapabilities(): Promise<Capabilities> {
   return { can_steer: obj?.can_steer === true, mode: obj?.mode === "web" ? "web" : "viewer" };
 }
 
-/** POST /api/agents/steer. Sends a steering instruction to a running agent. */
+/**
+ * POST /api/agents/steer. Sends an instruction to one agent of a running scan.
+ * A scan that has stopped is resumed with the message instead, which only its
+ * root agent can receive.
+ */
 export async function steerAgent(agentId: string, message: string): Promise<SteerResult> {
   const { ok, data } = await postJson("/api/agents/steer", {
     agent_id: agentId,
@@ -305,7 +312,9 @@ export async function steerAgent(agentId: string, message: string): Promise<Stee
     // The web UI serves many runs; the single-run viewer ignores this.
     ...(currentRunName ? { run: currentRunName } : {}),
   });
-  if (ok && data.ok === true) return { ok: true };
+  if (ok && data.ok === true) {
+    return { ok: true, delivery: data.delivery === "resumed" ? "resumed" : "steered" };
+  }
   return { ok: false, error: String(data.error ?? "unavailable") };
 }
 

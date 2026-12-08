@@ -164,6 +164,14 @@ class WebState:
         }
 
 
+def _valid_agent_id(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _valid_steer_message(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and len(value) <= _STEER_MESSAGE_MAX
+
+
 def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
     class WebHandler(BaseHTTPRequestHandler):
         server_version = "StrixWeb/1.0"
@@ -631,6 +639,41 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
             issues.log_follow_up(state.data_dir, run, issue_id, kind, delivery)
             return {"ok": True, "delivery": delivery, "run": run}
 
+        def _steer_by_resume(self, run_dir: Path, agent_id: str, message: str) -> None:
+            """Resume a stopped scan with the operator's message as its instruction.
+
+            The engine hands a resume instruction to the root agent's own
+            session, so only the root can be addressed this way; a sub-agent of
+            a scan that is not running has no loop to read its mailbox.
+            """
+            if self.run_is_active(run_dir):
+                self._send_json(
+                    HTTPStatus.CONFLICT, {"ok": False, "error": "steering_unavailable"}
+                )
+                return
+            if agent_id != self._snapshot_root(run_dir):
+                self._send_json(
+                    HTTPStatus.CONFLICT,
+                    {"ok": False, "error": "sub_agent_needs_a_running_scan"},
+                )
+                return
+            try:
+                state.jobs.resume(run_dir.name, instruction=message)
+            except LaunchError as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, {"ok": True, "delivery": "resumed"})
+
+        def run_is_active(self, run_dir: Path) -> bool:
+            return bool(state.run_activity(run_dir, read_run_summary(run_dir))["active"])
+
+        def _snapshot_root(self, run_dir: Path) -> str | None:
+            """The root agent recorded in the run's own state, with no scan running."""
+            for agent in build_run_state(run_dir).get("agents") or []:
+                if isinstance(agent, dict) and not agent.get("parent_id"):
+                    return str(agent.get("id"))
+            return None
+
         def _root_agent(self, run_dir: Path) -> str | None:
             """The live scan's root agent, or None when the scan is not running."""
             try:
@@ -648,22 +691,18 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown run"})
                 return
             agent_id = body.get("agent_id")
+            payload: dict[str, Any]
             if path == "/api/agents/steer":
                 message = body.get("message")
-                if not isinstance(agent_id, str) or not agent_id.strip():
+                if not _valid_agent_id(agent_id):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_agent_id"})
                     return
-                if (
-                    not isinstance(message, str)
-                    or not message.strip()
-                    or len(message) > _STEER_MESSAGE_MAX
-                ):
+                if not _valid_steer_message(message):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_message"})
                     return
-                payload: dict[str, Any]
                 remote, payload = "/steer", {"agent_id": agent_id, "message": message}
             elif path == "/api/agents/stop":
-                if not isinstance(agent_id, str) or not agent_id.strip():
+                if not _valid_agent_id(agent_id):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_agent_id"})
                     return
                 remote, payload = "/agents/stop", {"agent_id": agent_id}
@@ -676,13 +715,25 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                     "/approvals/decide",
                     {"approval_id": approval_id, "approved": approved},
                 )
+            self._dispatch_control(run_dir, path, remote, payload)
+
+        def _dispatch_control(
+            self, run_dir: Path, path: str, remote: str, payload: dict[str, Any]
+        ) -> None:
             try:
                 result = call_control(run_dir, remote, payload)
             except ControlUnavailableError:
+                # A message to a scan that is not running picks it back up with
+                # that message, the same way a follow-up on a finding does.
+                if path == "/api/agents/steer":
+                    self._steer_by_resume(
+                        run_dir, str(payload["agent_id"]), str(payload["message"])
+                    )
+                    return
                 self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "steering_unavailable"})
                 return
             if result.get("ok") is True:
-                self._send_json(HTTPStatus.OK, {"ok": True})
+                self._send_json(HTTPStatus.OK, {"ok": True, "delivery": "steered"})
             elif path == "/api/approvals/decide":
                 self._send_json(
                     HTTPStatus.CONFLICT,

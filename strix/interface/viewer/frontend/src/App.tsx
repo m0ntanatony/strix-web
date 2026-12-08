@@ -606,8 +606,19 @@ export default function App() {
                   finished={run.finished}
                   onOpenEmail={openEmailFromOverview}
                 />
-              ) : view === "agents" && agentCount > 0 ? (
-                <AgentsTab run={run} canSteer={web ? !!webInfo?.controllable : canSteer} />
+              ) : view === "agents" ? (
+                agentCount > 0 ? (
+                  <AgentsTab
+                    run={run}
+                    canSteer={web ? !!webInfo?.controllable : canSteer}
+                    resumable={web && !webInfo?.active}
+                  />
+                ) : (
+                  <p className="text-sm text-[#888]">
+                    No agents ran in this scan.{" "}
+                    {webInfo?.job?.has_log ? "The process log may say why." : ""}
+                  </p>
+                )
               ) : selected ? (
                 <div className="space-y-4">
                   <button
@@ -1050,7 +1061,16 @@ function TabButton({
   );
 }
 
-function AgentsTab({ run, canSteer }: { run: LoadedRun; canSteer: boolean }) {
+function AgentsTab({
+  run,
+  canSteer,
+  resumable,
+}: {
+  run: LoadedRun;
+  canSteer: boolean;
+  /** Web UI: the scan is not running, so a message restarts it with that task. */
+  resumable?: boolean;
+}) {
   const { web } = useWebMode();
   const { agents, events } = run.transcript;
   const graphAgents = useMemo(() => buildGraphAgents(agents, events), [agents, events]);
@@ -1058,8 +1078,11 @@ function AgentsTab({ run, canSteer }: { run: LoadedRun; canSteer: boolean }) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const selectedAgent = selectedId ? (agents.find((a) => a.id === selectedId) ?? null) : null;
 
-  // Live steering is only possible in-process (canSteer) while the scan runs.
+  // Live steering needs the running scan's control channel. In the web UI a
+  // scan that has stopped is not a dead end: a message picks it back up as its
+  // next instruction, so the composer stays, with the wording changed.
   const steerable = canSteer && !run.finished;
+  const offline = !steerable && !!resumable;
 
   return (
     <div className="space-y-5">
@@ -1087,7 +1110,7 @@ function AgentsTab({ run, canSteer }: { run: LoadedRun; canSteer: boolean }) {
       </div>
 
       {/* Live steering: only in-process while the scan runs. Otherwise omitted. */}
-      {steerable && <ScanPromptComposer agents={agents} />}
+      {(steerable || offline) && <ScanPromptComposer agents={agents} offline={offline} />}
 
       {/* Re-run always routes to Strix Cloud (local viewer only). */}
       {!web && (
