@@ -149,7 +149,7 @@ export function RunControls({
           </button>
         )}
       </div>
-      {info?.stale && (
+      {info?.stale && !info?.stop_reason && (
         <p className="text-xs text-amber-300/90">
           The scan process for this run is no longer running (the server or container may have restarted).
           Resume it to continue where it stopped.

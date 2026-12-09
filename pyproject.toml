@@ -266,6 +266,8 @@ ignore = [
 # Lazy imports keep the agents SDK / MCP / skills registry out of web startup;
 # the parsers normalize loop entries in place.
 "strix/interface/web/extensions.py" = ["PLC0415", "PLW2901", "TC003"]
+# Path is used at runtime by the readers here, not only in annotations.
+"strix/interface/web/stops.py" = ["TC003"]
 "strix/interface/web/scope.py" = ["PLC0415", "PLW2901", "TRY300", "PERF401"]
 # Lazy imports inside functions to avoid circular dependency with
 # strix.telemetry / strix.report.dedupe / cvss.

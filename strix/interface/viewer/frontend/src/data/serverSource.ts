@@ -528,6 +528,8 @@ export interface RunWebInfo {
   status: string | null;
   resumable: boolean;
   job: JobStatus | null;
+  /** Why the run is not running, when the engine recorded a reason. */
+  stop_reason: { title: string; detail: string } | null;
 }
 
 export function runWebInfo(raw: Record<string, unknown> | undefined | null): RunWebInfo | null {

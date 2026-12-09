@@ -982,3 +982,55 @@ def test_message_to_a_stopped_scan_picks_it_back_up(web: tuple[Client, WebState]
     assert again[0] == 409
     client.post("/api/scans/stop", {"run": "done_run"})
     _wait(lambda: not state.jobs.is_active("done_run"))
+
+
+def test_a_stopped_scan_says_why_it_stopped(web: tuple[Client, WebState]) -> None:
+    """A scan that went quiet should not look the same as one that finished."""
+    client, state = web
+    # No end_time and no live process: the engine never settled this run.
+    _make_run(state.data_dir, "cut_run", status="running")
+    (state.data_dir / ".web" / "logs").mkdir(parents=True, exist_ok=True)
+    (state.data_dir / ".web" / "logs" / "cut_run.log").write_text(
+        "working...\nScan cut_run stopped: persistent rate limit from the LLM provider\n",
+        encoding="utf-8",
+    )
+    (state.data_dir / ".web" / "jobs" / "cut_run.json").write_text(
+        json.dumps({"run_name": "cut_run", "kind": "scan", "state": "exited", "pid": 1}),
+        encoding="utf-8",
+    )
+    client.login()
+
+    _, run, _ = client.request("/api/run?run=cut_run")
+    reason = run["web"]["stop_reason"]
+    assert reason is not None
+    assert "rate-limited" in reason["title"]
+    assert "clears on its own" in reason["detail"]
+
+    # The run list carries it too, so the sidebar can show it without a second call.
+    _, runs, _ = client.request("/api/runs")
+    entry = next(r for r in runs["runs"] if r["name"] == "cut_run")
+    assert entry["stop_reason"]["title"] == reason["title"]
+
+
+def test_a_completed_scan_has_nothing_to_explain(web: tuple[Client, WebState]) -> None:
+    client, state = web
+    _make_run(state.data_dir, "good_run", status="completed")
+    client.login()
+    _, run, _ = client.request("/api/run?run=good_run")
+    assert run["web"]["stop_reason"] is None
+
+
+def test_the_engines_own_exit_reason_wins_over_the_log(web: tuple[Client, WebState]) -> None:
+    """coverage.json is what the engine decided; the log is only a fallback."""
+    client, state = web
+    run_dir = _make_run(state.data_dir, "broke_run", status="interrupted")
+    (run_dir / "coverage.json").write_text(
+        json.dumps({"completeness": {"exit_reason": "budget_exceeded"}}), encoding="utf-8"
+    )
+    (state.data_dir / ".web" / "logs").mkdir(parents=True, exist_ok=True)
+    (state.data_dir / ".web" / "logs" / "broke_run.log").write_text(
+        "persistent rate limit\n", encoding="utf-8"
+    )
+    client.login()
+    _, run, _ = client.request("/api/run?run=broke_run")
+    assert run["web"]["stop_reason"]["title"] == "Spending limit reached"

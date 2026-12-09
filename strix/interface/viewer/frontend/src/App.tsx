@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   AlertCircle,
   Bot,
+  CircleAlert,
   Mail,
   ChevronDown,
   Radar,
@@ -564,6 +565,9 @@ export default function App() {
                   onOpenRun={openRunFromList}
                 />
               )}
+              {web && webInfo?.stop_reason && (
+                <StopReasonBanner reason={webInfo.stop_reason} />
+              )}
               <ActionApprovalBanner />
 
               {web ? (
@@ -1035,6 +1039,35 @@ function OverviewTab({
         )
       )}
 
+    </div>
+  );
+}
+
+/**
+ * Why a scan is not running any more.
+ *
+ * A quiet scan looks the same as a finished one, which leaves the operator
+ * guessing; this says which it was, in the engine's own terms. The note about
+ * allowances answers the usual follow-up: an allowance belongs to one run of
+ * the process, so resuming hands the scan a full one again and it runs until
+ * it reaches that one too -- which reads as a scan that keeps stopping.
+ */
+function StopReasonBanner({ reason }: { reason: { title: string; detail: string } }) {
+  const recurring = /turn limit|Spending limit|stalled/.test(reason.title);
+  return (
+    <div className="animate-card-in flex gap-3 rounded-xl border border-amber-500/25 bg-amber-500/[0.06] p-4">
+      <CircleAlert className="mt-0.5 h-4 w-4 flex-shrink-0 text-amber-400" aria-hidden="true" />
+      <div className="min-w-0 space-y-1">
+        <p className="text-sm font-semibold text-amber-200">{reason.title}</p>
+        {reason.detail && <p className="text-xs leading-relaxed text-[#bbb]">{reason.detail}</p>}
+        {recurring && (
+          <p className="text-xs leading-relaxed text-[#888]">
+            Turn and spending allowances cover one run of the process, so resuming gives the scan
+            a full allowance again and it stops on reaching that one too. Raise the limit to get
+            past it, rather than resuming repeatedly.
+          </p>
+        )}
+      </div>
     </div>
   );
 }

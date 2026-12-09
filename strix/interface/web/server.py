@@ -40,7 +40,7 @@ from strix.interface.viewer.transcript import (
     read_vulnerabilities,
     severity_counts,
 )
-from strix.interface.web import extensions, issues, settings_store
+from strix.interface.web import extensions, issues, settings_store, stops
 from strix.interface.web.auth import SESSION_COOKIE, SESSION_TTL_SECONDS, WebAuth
 from strix.interface.web.control import ControlUnavailableError, call_control, read_control
 from strix.interface.web.jobs import JobManager, LaunchError, LaunchRequest, valid_run_name
@@ -133,8 +133,13 @@ class WebState:
         activity = self.run_activity(run_dir, record)
         record["finished"] = activity["finished"]
         record["status"] = activity["status"]
+        activity["stop_reason"] = self.stop_reason(run_dir, activity)
         record["web"] = activity
         return record
+
+    def stop_reason(self, run_dir: Path, activity: dict[str, Any]) -> dict[str, str] | None:
+        """Why this run is not running, read back from what the engine wrote."""
+        return stops.explain_stop(run_dir, activity, self.jobs.log_path(run_dir.name))
 
     def runs_payload(self) -> dict[str, Any]:
         runs = []
@@ -150,6 +155,7 @@ class WebState:
                 )
             entry.update(
                 title=(activity["job"] or {}).get("title"),
+                stop_reason=self.stop_reason(run_dir, activity),
                 finished=activity["finished"],
                 status=activity["status"],
                 active=activity["active"],
