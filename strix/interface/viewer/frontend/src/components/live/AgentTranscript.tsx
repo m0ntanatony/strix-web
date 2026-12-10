@@ -29,7 +29,7 @@ class RendererErrorBoundary extends Component<
   }
 }
 
-function SafeToolRenderer(props: ToolRendererProps) {
+export function SafeToolRenderer(props: ToolRendererProps) {
   const Renderer = getToolRenderer(props.toolName, props.mcpConnection);
   return (
     <RendererErrorBoundary toolName={props.toolName}>
@@ -42,7 +42,7 @@ function SafeToolRenderer(props: ToolRendererProps) {
  * args/result arrive as either a JSON object or a Python-repr string
  * ("{'thought': '...'}"). Try JSON, then a naive python->json pass, then wrap
  * the raw string so the fallback renderer can display it. Never throws. */
-function coerce(value: unknown): unknown {
+export function coerce(value: unknown): unknown {
   if (value == null || typeof value !== "string") return value;
   const t = value.trim();
   if (!t) return value;
@@ -63,11 +63,11 @@ function coerce(value: unknown): unknown {
   }
 }
 
-function asOptionalString(value: unknown): string | null {
+export function asOptionalString(value: unknown): string | null {
   return typeof value === "string" && value ? value : null;
 }
 
-function asRecord(value: unknown): Record<string, unknown> {
+export function asRecord(value: unknown): Record<string, unknown> {
   const c = coerce(value);
   if (c && typeof c === "object" && !Array.isArray(c)) return c as Record<string, unknown>;
   if (c == null) return {};
@@ -75,13 +75,13 @@ function asRecord(value: unknown): Record<string, unknown> {
 }
 
 /** Numeric suffix of an event id ("tool_37" -> 37) for stable ordering. */
-function eventSeq(id: string): number {
+export function eventSeq(id: string): number {
   const m = /(\d+)$/.exec(id);
   return m ? parseInt(m[1], 10) : 0;
 }
 
 /** A chat event whose author is the human/user (vs an assistant "thinking"). */
-function isUserChat(event: TranscriptEvent): boolean {
+export function isUserChat(event: TranscriptEvent): boolean {
   const role = event.data?.role;
   return event.type === "chat" && (role === "user" || role === "human");
 }
@@ -92,7 +92,7 @@ function isUserChat(event: TranscriptEvent): boolean {
  * already represented via the sending agent's tool renderer, so we never render
  * them as chat bubbles here.
  */
-function isInterAgentDelivery(event: TranscriptEvent): boolean {
+export function isInterAgentDelivery(event: TranscriptEvent): boolean {
   return isUserChat(event) && String(event.data?.content ?? "").startsWith("[Message from ");
 }
 
@@ -105,7 +105,7 @@ function isInterAgentDelivery(event: TranscriptEvent): boolean {
  * and every inter-agent delivery; keep the rest, which are the human's live
  * instructions, rendered as "User" bubbles.
  */
-function hiddenUserEventIds(agentEventsInOrder: TranscriptEvent[]): Set<string> {
+export function hiddenUserEventIds(agentEventsInOrder: TranscriptEvent[]): Set<string> {
   const hidden = new Set<string>();
   let sawInitialInput = false;
   for (const e of agentEventsInOrder) {
@@ -122,7 +122,7 @@ function hiddenUserEventIds(agentEventsInOrder: TranscriptEvent[]): Set<string> 
   return hidden;
 }
 
-const STATUS_STYLE: Record<string, string> = {
+export const STATUS_STYLE: Record<string, string> = {
   completed: "text-emerald-400 border-emerald-500/30 bg-emerald-500/10",
   running: "text-blue-400 border-blue-500/30 bg-blue-500/10",
   waiting: "text-yellow-400 border-yellow-500/30 bg-yellow-500/10",

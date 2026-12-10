@@ -54,6 +54,7 @@ import { rehypeCodeMeta, mdComponents } from "@/components/vulnerability/MdCodeB
 import { CodeDiffBlock } from "@/components/vulnerability/CodeDiffBlock";
 import { PocBlock } from "@/components/vulnerability/PocBlock";
 import { RiskAssessment } from "@/components/vulnerability/IssueSidebar";
+import { MenuDivider, MenuItem, Popover } from "@/components/web/Menu";
 
 type Activity = NonNullable<Vulnerability["web"]>["activity"][number];
 type TextField = "description" | "impact" | "technical_analysis" | "remediation_steps";
@@ -375,7 +376,7 @@ function Header({
                   setMenu(false);
                 }}
               />
-              <div className="my-1 border-t border-[#222]" />
+              <MenuDivider />
               {hidden ? (
                 <MenuItem
                   icon={Eye}
@@ -496,67 +497,6 @@ function TaskPopover({
         </button>
       </div>
     </Popover>
-  );
-}
-
-function Popover({ children, onClose, className }: { children: ReactNode; onClose: () => void; className?: string }) {
-  const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const onDown = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) onClose();
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    // Deferred, so the click that opened it does not close it.
-    const id = window.setTimeout(() => document.addEventListener("mousedown", onDown));
-    document.addEventListener("keydown", onKey);
-    return () => {
-      window.clearTimeout(id);
-      document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [onClose]);
-  return (
-    <div
-      ref={ref}
-      className={cn(
-        "absolute right-0 top-full z-30 mt-1.5 rounded-lg border border-[#2a2a2a] bg-[#0d0d0d] py-1 shadow-xl shadow-black/60",
-        className
-      )}
-    >
-      {children}
-    </div>
-  );
-}
-
-function MenuItem({
-  icon: Icon,
-  label,
-  onClick,
-  danger,
-  checked,
-  iconClass,
-}: {
-  icon?: LucideIcon;
-  label: ReactNode;
-  onClick: () => void;
-  danger?: boolean;
-  checked?: boolean;
-  iconClass?: string;
-}) {
-  return (
-    <button
-      onClick={onClick}
-      className={cn(
-        "flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm transition-colors hover:bg-white/[0.06]",
-        danger ? "text-red-400" : "text-[#ddd]"
-      )}
-    >
-      {Icon && <Icon className={cn("h-3.5 w-3.5 flex-shrink-0", iconClass)} aria-hidden="true" />}
-      <span className="min-w-0 flex-1 truncate">{label}</span>
-      {checked && <Check className="h-3.5 w-3.5 flex-shrink-0 text-white" aria-hidden="true" />}
-    </button>
   );
 }
 

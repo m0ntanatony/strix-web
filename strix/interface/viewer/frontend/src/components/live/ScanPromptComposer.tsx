@@ -32,6 +32,13 @@ interface ScanPromptComposerProps {
    * resumes with, which only the root agent can receive.
    */
   offline?: boolean;
+  /**
+   * Web UI activity view: the agent being looked at. The target follows it
+   * when that agent can still receive a message, else it falls back to Root.
+   */
+  targetAgentId?: string | null;
+  /** Word it as the operator's hint to the agents (activity view). */
+  hint?: boolean;
   className?: string;
 }
 
@@ -47,6 +54,8 @@ export function ScanPromptComposer({
   agents,
   fixedAgentId,
   offline = false,
+  targetAgentId,
+  hint = false,
   className,
 }: ScanPromptComposerProps) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -100,6 +109,16 @@ export function ScanPromptComposer({
   // Selected target for the multi-agent variant. ROOT sentinel by default.
   const [selectedTarget, setSelectedTarget] = useState<string>(ROOT_TARGET_VALUE);
   const [menuOpen, setMenuOpen] = useState(false);
+
+  // Follow the agent the operator is looking at.
+  useEffect(() => {
+    if (targetAgentId === undefined) return;
+    setSelectedTarget(
+      targetAgentId && targetOptions.some((a) => a.id === targetAgentId) ? targetAgentId : ROOT_TARGET_VALUE
+    );
+    // Only when the focused agent changes; a manual pick stays until then.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [targetAgentId, targetOptions.length]);
 
   // If the selected child target disappears (finished), fall back to Root.
   useEffect(() => {
@@ -195,8 +214,11 @@ export function ScanPromptComposer({
         <div className="flex min-w-0 items-center gap-2">
           <Sparkles className="h-4 w-4 shrink-0 text-[#666]" />
           <span className="truncate text-sm font-medium text-white">
-            {offline ? "Give the scan another task" : "Guide the agent"}
+            {offline ? "Give the scan another task" : hint ? "Give the agents a hint" : "Guide the agent"}
           </span>
+          {hint && !offline && (
+            <span className="truncate text-xs text-[#666]">→ {targetName}</span>
+          )}
         </div>
         <ChevronUp className="h-4 w-4 shrink-0 text-[#777]" />
       </button>
@@ -215,10 +237,14 @@ export function ScanPromptComposer({
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             <Sparkles className="h-4 w-4 text-[#666]" />
-            <p className="text-sm font-medium text-white">Live prompt</p>
+            <p className="text-sm font-medium text-white">{hint ? "Operator hint" : "Live prompt"}</p>
           </div>
           <p className="mt-0.5 text-xs text-[#777]">
-            {offline ? "Not running — sending picks the scan back up" : "Connected"}
+            {offline
+              ? "Not running — sending picks the scan back up"
+              : hint
+                ? "The agent reads it at its next step"
+                : "Connected"}
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-2">
@@ -301,7 +327,9 @@ export function ScanPromptComposer({
           placeholder={
             offline
               ? "Give the scan its next task; it starts back up to do it…"
-              : "Send a live prompt to the running pentest…"
+              : hint
+                ? "A lead to follow, a correction, something to skip…"
+                : "Send a live prompt to the running pentest…"
           }
           maxLength={4000}
           disabled={sending}
@@ -330,7 +358,7 @@ export function ScanPromptComposer({
           ) : (
             <ArrowUp className="h-4 w-4" strokeWidth={2.5} />
           )}
-          <span>Send prompt</span>
+          <span>{hint ? "Send hint" : "Send prompt"}</span>
         </button>
       </div>
     </div>

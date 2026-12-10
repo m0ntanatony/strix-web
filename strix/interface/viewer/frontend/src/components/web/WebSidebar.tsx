@@ -1,8 +1,36 @@
-import { useMemo, useState } from "react";
-import { FlaskConical, LogOut, Plus, Search, Settings } from "lucide-react";
-import type { LabRunMeta, PendingJob, RunListEntry, RunsPayload } from "@/data/serverSource";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  Copy,
+  Download,
+  FlaskConical,
+  LogOut,
+  MoreHorizontal,
+  Pencil,
+  Play,
+  Plus,
+  RotateCw,
+  ScrollText,
+  Search,
+  Settings,
+  Square,
+  Trash2,
+} from "lucide-react";
+import {
+  deleteScan,
+  downloadUrl,
+  renameScan,
+  resumeScan,
+  retryScan,
+  stopScan,
+  type ActionResult,
+  type LabRunMeta,
+  type PendingJob,
+  type RunListEntry,
+  type RunsPayload,
+} from "@/data/serverSource";
 import { runTitle } from "@/lib/target-utils";
 import { cn } from "@/lib/utils";
+import { MenuDivider, MenuItem, Popover } from "@/components/web/Menu";
 
 /**
  * Web UI left rail, laid out like a chat app: "New scan" on top, every scan as
@@ -18,6 +46,11 @@ interface Item {
   state: "running" | "starting" | "failed" | "done" | "stopped";
   counts: { critical: number; high: number; medium: number; low: number } | null;
   lab: string | null;
+  /** Has run data (run.json); a job that never started has only a log. */
+  hasData: boolean;
+  /** A process for it is alive (running, starting, or bringing a lab app up). */
+  live: boolean;
+  resumable: boolean;
 }
 
 const LAB_KIND: Record<string, string> = {
@@ -63,6 +96,9 @@ function fromRun(run: RunListEntry): Item {
     state,
     counts: run.severity_counts,
     lab: labLabel(run.lab),
+    hasData: true,
+    live: !!run.active,
+    resumable: !!run.resumable,
   };
 }
 
@@ -84,6 +120,9 @@ function fromPending(job: PendingJob): Item {
     state: job.active ? "starting" : job.state === "stopped" ? "stopped" : "failed",
     counts: null,
     lab: labLabel(job.lab),
+    hasData: false,
+    live: job.active,
+    resumable: false,
   };
 }
 
@@ -107,6 +146,9 @@ export default function WebSidebar({
   onSettings,
   onLab,
   onLogout,
+  onChanged,
+  onOpenLog,
+  onDeleted,
 }: {
   runs: RunsPayload | null;
   activeRun: string | null;
@@ -119,8 +161,33 @@ export default function WebSidebar({
   onSettings: () => void;
   onLab: () => void;
   onLogout: () => void;
+  /** A row action changed a scan: refresh the list (and the open scan). */
+  onChanged: () => void;
+  onOpenLog: (name: string) => void;
+  onDeleted: (name: string) => void;
 }) {
   const [query, setQuery] = useState("");
+  const [notice, setNotice] = useState<string | null>(null);
+  useEffect(() => {
+    if (!notice) return;
+    const id = window.setTimeout(() => setNotice(null), 6000);
+    return () => window.clearTimeout(id);
+  }, [notice]);
+
+  const actions: RowActions = {
+    open: onSelectRun,
+    openLog: onOpenLog,
+    run: async (fn, after) => {
+      const result = await fn();
+      if (!result.ok) {
+        setNotice(readable(result.error));
+        return;
+      }
+      after?.(result);
+      onChanged();
+    },
+    deleted: onDeleted,
+  };
 
   const items = useMemo(() => {
     const all = [...(runs?.pending ?? []).map(fromPending), ...(runs?.runs ?? []).map(fromRun)];
@@ -167,11 +234,11 @@ export default function WebSidebar({
       <nav className="mt-3 flex-1 overflow-y-auto px-2 pb-4 scrollbar-thin">
         {items.live.length > 0 && <Section label="Running" />}
         {items.live.map((item) => (
-          <Row key={item.name} item={item} active={item.name === activeRun} onClick={() => onSelectRun(item.name)} />
+          <Row key={item.name} item={item} active={item.name === activeRun} actions={actions} />
         ))}
         {items.rest.length > 0 && <Section label="Scans" />}
         {items.rest.map((item) => (
-          <Row key={item.name} item={item} active={item.name === activeRun} onClick={() => onSelectRun(item.name)} />
+          <Row key={item.name} item={item} active={item.name === activeRun} actions={actions} />
         ))}
         {runs && items.live.length + items.rest.length === 0 && (
           <p className="px-3 py-6 text-center text-xs text-[#555]">
@@ -179,6 +246,12 @@ export default function WebSidebar({
           </p>
         )}
       </nav>
+
+      {notice && (
+        <p role="alert" className="mx-3 mb-2 rounded-md border border-red-500/30 bg-red-500/10 px-2.5 py-1.5 text-[12px] text-red-300">
+          {notice}
+        </p>
+      )}
 
       <div className="border-t border-white/[0.08] p-2">
         <button
@@ -217,40 +290,171 @@ function Section({ label }: { label: string }) {
   return <div className="px-3 pb-1 pt-3 text-[11px] font-medium uppercase tracking-wide text-[#555]">{label}</div>;
 }
 
-function Row({ item, active, onClick }: { item: Item; active: boolean; onClick: () => void }) {
+interface RowActions {
+  open: (name: string) => void;
+  openLog: (name: string) => void;
+  run: (fn: () => Promise<ActionResult>, after?: (result: ActionResult) => void) => Promise<void>;
+  deleted: (name: string) => void;
+}
+
+function readable(error: string | undefined): string {
+  if (!error) return "That did not work.";
+  return error.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
+}
+
+function Row({ item, active, actions }: { item: Item; active: boolean; actions: RowActions }) {
   const ago = timeAgo(item.when);
   const sev = item.counts;
+  const [menu, setMenu] = useState(false);
+  const [draft, setDraft] = useState<string | null>(null);
+  const anchor = useRef<HTMLButtonElement>(null);
+
+  const rename = async () => {
+    const title = (draft ?? "").trim();
+    setDraft(null);
+    if (title && title !== item.title) await actions.run(() => renameScan(item.name, title));
+  };
+
+  const choose = (fn: () => void) => () => {
+    setMenu(false);
+    fn();
+  };
+
   return (
-    <button
-      onClick={onClick}
+    <div
       className={cn(
-        "group flex w-full items-start gap-2.5 rounded-lg px-3 py-2 text-left transition-colors",
+        "group relative flex w-full items-start gap-2.5 rounded-lg px-3 py-2 transition-colors",
         active ? "bg-white/[0.1]" : "hover:bg-white/[0.05]"
       )}
     >
       <span className={cn("mt-1.5 h-2 w-2 flex-shrink-0 rounded-full", DOT[item.state])} />
-      <span className="min-w-0 flex-1">
-        <span className="flex items-baseline gap-2">
-          <span className={cn("flex-1 truncate text-[13px] font-medium", active ? "text-white" : "text-[#ddd]")}>
-            {item.title}
-          </span>
-          {ago && <span className="flex-shrink-0 text-[11px] text-[#555]">{ago}</span>}
-        </span>
-        <span className="mt-0.5 flex items-center gap-2">
-          {item.lab && (
-            <span className="flex-shrink-0 rounded bg-emerald-500/10 px-1 text-[10px] text-emerald-300">{item.lab}</span>
-          )}
-          <span className="flex-1 truncate text-[11px] capitalize text-[#666]">{item.subtitle}</span>
-          {sev && (
-            <span className="flex flex-shrink-0 items-center gap-1.5 text-[10px] tabular-nums">
-              {sev.critical > 0 && <span className="text-red-500">{sev.critical}C</span>}
-              {sev.high > 0 && <span className="text-orange-500">{sev.high}H</span>}
-              {sev.medium > 0 && <span className="text-yellow-500">{sev.medium}M</span>}
-              {sev.low > 0 && <span className="text-blue-400">{sev.low}L</span>}
+      {draft != null ? (
+        <input
+          autoFocus
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onBlur={() => void rename()}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") void rename();
+            if (e.key === "Escape") setDraft(null);
+          }}
+          aria-label="Scan title"
+          className="min-w-0 flex-1 rounded border border-white/25 bg-black px-1.5 py-0.5 text-[13px] text-white outline-none"
+        />
+      ) : (
+        <button onClick={() => actions.open(item.name)} className="min-w-0 flex-1 text-left">
+          <span className="flex items-baseline gap-2">
+            <span className={cn("flex-1 truncate text-[13px] font-medium", active ? "text-white" : "text-[#ddd]")}>
+              {item.title}
             </span>
+            {ago && (
+              <span
+                className={cn(
+                  "flex-shrink-0 text-[11px] text-[#555] group-hover:invisible",
+                  (menu || active) && "invisible",
+                  "[@media(hover:none)]:invisible"
+                )}
+              >
+                {ago}
+              </span>
+            )}
+          </span>
+          <span className="mt-0.5 flex items-center gap-2">
+            {item.lab && (
+              <span className="flex-shrink-0 rounded bg-emerald-500/10 px-1 text-[10px] text-emerald-300">{item.lab}</span>
+            )}
+            <span className="flex-1 truncate text-[11px] capitalize text-[#666]">{item.subtitle}</span>
+            {sev && (
+              <span className="flex flex-shrink-0 items-center gap-1.5 text-[10px] tabular-nums">
+                {sev.critical > 0 && <span className="text-red-500">{sev.critical}C</span>}
+                {sev.high > 0 && <span className="text-orange-500">{sev.high}H</span>}
+                {sev.medium > 0 && <span className="text-yellow-500">{sev.medium}M</span>}
+                {sev.low > 0 && <span className="text-blue-400">{sev.low}L</span>}
+              </span>
+            )}
+          </span>
+        </button>
+      )}
+      {draft == null && (
+        <button
+          ref={anchor}
+          onClick={() => setMenu(!menu)}
+          aria-label={`Actions for ${item.title}`}
+          aria-haspopup="menu"
+          aria-expanded={menu}
+          className={cn(
+            "absolute right-2 top-1.5 rounded-md p-1 text-[#888] transition-opacity hover:bg-white/[0.1] hover:text-white",
+            menu || active ? "opacity-100" : "opacity-0 focus:opacity-100 group-hover:opacity-100",
+            "[@media(hover:none)]:opacity-100"
           )}
-        </span>
-      </span>
-    </button>
+        >
+          <MoreHorizontal className="h-4 w-4" />
+        </button>
+      )}
+      {menu && (
+        <Popover anchor={anchor} onClose={() => setMenu(false)} width={210}>
+          <MenuItem icon={ScrollText} label="Process log" onClick={choose(() => actions.openLog(item.name))} />
+          <MenuItem icon={Pencil} label="Rename" onClick={choose(() => setDraft(item.title))} />
+          <MenuItem
+            icon={Copy}
+            label="Copy run name"
+            onClick={choose(() => void navigator.clipboard?.writeText(item.name))}
+          />
+          {item.hasData && (
+            <MenuItem
+              icon={Download}
+              label="Download report"
+              onClick={choose(() => window.open(downloadUrl(item.name, "md"), "_blank", "noopener"))}
+            />
+          )}
+          <MenuDivider />
+          {item.live ? (
+            <MenuItem
+              icon={Square}
+              label={item.state === "starting" ? "Cancel" : "Stop"}
+              onClick={choose(() => void actions.run(() => stopScan(item.name)))}
+            />
+          ) : (
+            <>
+              {item.resumable && (
+                <MenuItem
+                  icon={Play}
+                  label="Resume"
+                  onClick={choose(() => void actions.run(() => resumeScan(item.name)))}
+                />
+              )}
+              {(item.state === "failed" || item.state === "stopped") && (
+                <MenuItem
+                  icon={RotateCw}
+                  label="Retry from scratch"
+                  onClick={choose(
+                    () =>
+                      void actions.run(
+                        () => retryScan(item.name),
+                        (result) => {
+                          const next = result.ok ? result.data.run : null;
+                          if (typeof next === "string") actions.open(next);
+                        }
+                      )
+                  )}
+                />
+              )}
+            </>
+          )}
+          <MenuDivider />
+          <MenuItem
+            icon={Trash2}
+            label="Delete"
+            danger
+            disabled={item.live}
+            hint={item.live ? "stop it first" : undefined}
+            onClick={choose(() => {
+              if (!window.confirm(`Delete "${item.title}" with its results and log? This cannot be undone.`)) return;
+              void actions.run(() => deleteScan(item.name), () => actions.deleted(item.name));
+            })}
+          />
+        </Popover>
+      )}
+    </div>
   );
 }

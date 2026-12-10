@@ -12,7 +12,10 @@ import {
   Building2,
   History,
   Plus,
+  RotateCw,
   ScrollText,
+  Square,
+  Trash2,
 } from "lucide-react";
 import type { Vulnerability, VulnerabilitySeverity } from "@/types/issues";
 import { SEVERITY_COLORS } from "@/types/issues";
@@ -41,10 +44,16 @@ import {
   setCurrentRunName,
   logout,
   SESSION_EXPIRED_EVENT,
+  deleteScan,
+  retryScan,
+  stopScan,
+  type ActionResult,
   type AuthStatus,
   type LoadedRun,
+  type PendingJob,
   type RunsPayload,
 } from "@/data/serverSource";
+import { cn } from "@/lib/utils";
 import { SIGNUP_URL, DEMO_URL, ctaUrl, trackCta } from "@/lib/cta";
 import { runTitle } from "@/lib/target-utils";
 import Sidebar from "@/components/Sidebar";
@@ -60,11 +69,14 @@ import SettingsView from "@/components/web/SettingsView";
 import { RunControls, ScanLogView } from "@/components/web/RunControls";
 import WebSidebar from "@/components/web/WebSidebar";
 import LabView from "@/components/lab/LabView";
+import { ActivityView } from "@/components/web/activity/ActivityView";
 
 export type View =
   | "overview"
   | "issues"
   | "agents"
+  // Web UI scan page: what the agents are doing.
+  | "activity"
   | "history"
   | "email"
   | "feedback"
@@ -268,7 +280,11 @@ export default function App() {
 
   useEffect(() => {
     if (initialViewAppliedRef.current || !run) return;
-    if (run.finished) {
+    if (web) {
+      // The web UI's scan page is its activity, finished or not.
+      initialViewAppliedRef.current = true;
+      setView("activity");
+    } else if (run.finished) {
       initialViewAppliedRef.current = true;
       setView("overview");
     } else if (agentCount > 0) {
@@ -277,7 +293,7 @@ export default function App() {
       initialViewAppliedRef.current = true;
       setView("agents");
     }
-  }, [run, agentCount]);
+  }, [run, agentCount, web]);
 
   // User-initiated navigation: mark the default guard applied so the per-run
   // default effect never yanks the user off the view they chose.
@@ -348,7 +364,7 @@ export default function App() {
       const pending = runs?.pending?.some((p) => p.name === name) ?? false;
       if (name !== shownRunName || activeRun !== name) selectRun(name);
       setSelectedId(null);
-      userSetView(pending ? "log" : "overview");
+      userSetView(pending ? "log" : "activity");
     },
     [runs, shownRunName, activeRun, selectRun, userSetView]
   );
@@ -359,6 +375,16 @@ export default function App() {
     void refreshRuns();
     setReloadKey((k) => k + 1);
   }, [refreshRuns]);
+
+  // The open scan was deleted from the sidebar: show the newest one instead.
+  const onScanGone = useCallback(() => {
+    setActiveRun(null);
+    setRun(null);
+    setError(null);
+    setSelectedId(null);
+    initialViewAppliedRef.current = false;
+    setReloadKey((k) => k + 1);
+  }, []);
 
   const onRunDeleted = useCallback(() => {
     setActiveRun(null);
@@ -395,6 +421,14 @@ export default function App() {
             userSetView("settings");
           }}
           onLogout={() => void onForget()}
+          onChanged={onRunChanged}
+          onOpenLog={(name) => {
+            if (name !== shownRunName || activeRun !== name) selectRun(name);
+            userSetView("log");
+          }}
+          onDeleted={(name) => {
+            if (name === shownRunName) onScanGone();
+          }}
         />
       ) : (
       <Sidebar
@@ -507,9 +541,17 @@ export default function App() {
           ) : view === "log" && web && !run ? (
             shownRunName ? (
               <div className="space-y-5">
-                <div>
-                  <h1 className="text-2xl font-semibold text-white">{pendingTitle ?? shownRunName}</h1>
-                  <p className="mt-1 font-mono text-sm text-[#888]">{shownRunName}</p>
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <h1 className="text-2xl font-semibold text-white">{pendingTitle ?? shownRunName}</h1>
+                    <p className="mt-1 font-mono text-sm text-[#888]">{shownRunName}</p>
+                  </div>
+                  <PendingActions
+                    job={runs?.pending?.find((p) => p.name === shownRunName) ?? null}
+                    onChanged={onRunChanged}
+                    onRetried={(name) => openRunFromList(name)}
+                    onDeleted={onScanGone}
+                  />
                 </div>
                 <WorkspaceTabs
                   view={view}
@@ -615,6 +657,19 @@ export default function App() {
 
               {view === "log" && web && shownRunName ? (
                 <ScanLogView run={shownRunName} embedded />
+              ) : web && (view === "activity" || view === "agents") ? (
+                <ActivityView
+                  run={run}
+                  runName={shownRunName}
+                  live={!!webInfo?.active && !run.finished}
+                  steerable={!!webInfo?.controllable && !run.finished}
+                  resumable={!webInfo?.active}
+                  onOpenFinding={(title) => {
+                    const match = run.vulnerabilities.find((v) => v.title === title);
+                    setSelectedId(match?.id ?? null);
+                    userSetView("issues");
+                  }}
+                />
               ) : view === "overview" ? (
                 <OverviewTab
                   summary={run.summary}
@@ -1216,6 +1271,72 @@ function AgentsTab({
   );
 }
 
+/** Web UI: a scan with only a process log (still starting, or failed to start). */
+function PendingActions({
+  job,
+  onChanged,
+  onRetried,
+  onDeleted,
+}: {
+  job: PendingJob | null;
+  onChanged: () => void;
+  onRetried: (name: string) => void;
+  onDeleted: () => void;
+}) {
+  const [busy, setBusy] = useState<string | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  if (!job) return null;
+  const act = async (name: string, fn: () => Promise<ActionResult>, after?: (r: ActionResult) => void) => {
+    setBusy(name);
+    setProblem(null);
+    const result = await fn();
+    setBusy(null);
+    if (!result.ok) {
+      setProblem(result.error.replace(/_/g, " "));
+      return;
+    }
+    after?.(result);
+    onChanged();
+  };
+  const button =
+    "inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#333] px-3 py-1.5 text-xs text-[#ddd] transition-colors hover:border-[#555] disabled:opacity-40";
+  return (
+    <div className="flex flex-col items-end gap-1.5">
+      <div className="flex gap-2">
+        {job.active ? (
+          <button className={button} disabled={busy !== null} onClick={() => void act("stop", () => stopScan(job.name))}>
+            <Square className="h-3.5 w-3.5" /> Cancel
+          </button>
+        ) : (
+          <>
+            <button
+              className={button}
+              disabled={busy !== null}
+              onClick={() =>
+                void act("retry", () => retryScan(job.name), (r) => {
+                  if (r.ok && typeof r.data.run === "string") onRetried(r.data.run);
+                })
+              }
+            >
+              <RotateCw className="h-3.5 w-3.5" /> Retry
+            </button>
+            <button
+              className={cn(button, "hover:border-red-500/50 hover:text-red-300")}
+              disabled={busy !== null}
+              onClick={() => {
+                if (window.confirm("Delete this scan and its log?")) void act("delete", () => deleteScan(job.name), onDeleted);
+              }}
+            >
+              <Trash2 className="h-3.5 w-3.5" /> Delete
+            </button>
+          </>
+        )}
+      </div>
+      {problem && <p className="text-xs text-red-400">{problem}</p>}
+    </div>
+  );
+}
+
 /** Web UI: the selected run has no run.json yet (starting) or there are no runs. */
 function WebNoRunData({
   activeRun,
@@ -1281,9 +1402,9 @@ function WorkspaceTabs({
   const tabs: { id: View; label: string }[] = logOnly
     ? [{ id: "log", label: "Log" }]
     : [
+        { id: "activity", label: agents > 1 ? `Activity · ${agents} agents` : "Activity" },
         { id: "overview", label: "Overview" },
         { id: "issues", label: issues > 0 ? `Issues (${issues})` : "Issues" },
-        { id: "agents", label: agents > 0 ? `Agents (${agents})` : "Agents" },
         ...(hasLog ? [{ id: "log" as View, label: "Log" }] : []),
       ];
   return (

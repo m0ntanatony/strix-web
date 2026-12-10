@@ -91,6 +91,17 @@ function CenterOnRoot({ nodes }: { nodes: Node[] }) {
   return null;
 }
 
+/** Compact strip: keep the whole tree in view as it grows or the strip is resized. */
+function FitAll({ count, fitKey }: { count: number; fitKey?: string | number }) {
+  const { fitView } = useReactFlow();
+  useEffect(() => {
+    if (count === 0) return;
+    const id = setTimeout(() => fitView({ padding: 0.12, minZoom: 0.5, maxZoom: 0.9, duration: 250 }), 80);
+    return () => clearTimeout(id);
+  }, [count, fitKey, fitView]);
+  return null;
+}
+
 function SmoothControls() {
   const { zoomIn, zoomOut, fitView } = useReactFlow();
   return (
@@ -123,6 +134,10 @@ interface AgentGraphProps {
   eventsLoaded?: boolean;
   eventsEmpty?: boolean;
   scanCompleted?: boolean;
+  /** A short strip (web activity view): fit the whole tree, no minimap. */
+  compact?: boolean;
+  /** Refit when this changes (the strip's height). */
+  fitKey?: string | number;
 }
 
 export default function AgentGraph({
@@ -132,6 +147,8 @@ export default function AgentGraph({
   eventsLoaded,
   eventsEmpty,
   scanCompleted,
+  compact = false,
+  fitKey,
 }: AgentGraphProps) {
   const [nodes, setNodes, onNodesChange] = useNodesState<Node>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
@@ -232,9 +249,9 @@ export default function AgentGraph({
       className="bg-black"
     >
       <Background color="#111" gap={20} />
-      <CenterOnRoot nodes={nodes} />
+      {compact ? <FitAll count={nodes.length} fitKey={fitKey} /> : <CenterOnRoot nodes={nodes} />}
       <SmoothControls />
-      <MiniMap
+      {!compact && <MiniMap
         position="bottom-left"
         nodeColor={(n) => {
           const status = (n.data as Record<string, unknown>)?.status as string;
@@ -246,7 +263,7 @@ export default function AgentGraph({
         maskColor="rgba(0,0,0,0.8)"
         style={{ width: 80, height: 50 }}
         className="!bg-[#0a0a0a] !border-[#222]"
-      />
+      />}
     </ReactFlow>
       </div>
     </div>
