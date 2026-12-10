@@ -640,16 +640,19 @@ export default function App() {
                 )
               ) : selected ? (
                 <div className="space-y-4">
-                  <button
-                    onClick={() => setSelectedId(null)}
-                    className="cursor-pointer inline-flex items-center gap-1.5 text-sm text-[#888] hover:text-white transition-colors"
-                  >
-                    <ArrowLeft className="w-4 h-4" /> Back to all findings
-                  </button>
+                  {!web && (
+                    <button
+                      onClick={() => setSelectedId(null)}
+                      className="cursor-pointer inline-flex items-center gap-1.5 text-sm text-[#888] hover:text-white transition-colors"
+                    >
+                      <ArrowLeft className="w-4 h-4" /> Back to all findings
+                    </button>
+                  )}
                   <VulnerabilityDetail
                     vulnerability={selected}
                     run={shownRunName}
                     onTriaged={() => setReloadKey((k) => k + 1)}
+                    onBack={() => setSelectedId(null)}
                   />
                 </div>
               ) : (
@@ -896,10 +899,25 @@ function FindingsList({
             {v.target && (
               <span className="block text-xs text-[#666] font-mono truncate">{v.target}</span>
             )}
+            {v.tags && v.tags.length > 0 && (
+              <span className="mt-1 flex flex-wrap gap-1">
+                {v.tags.slice(0, 5).map((t) => (
+                  <span key={t} className="rounded border border-[#2a2a2a] px-1.5 text-[10px] text-[#999]">
+                    {t}
+                  </span>
+                ))}
+                {v.tags.length > 5 && <span className="text-[10px] text-[#666]">+{v.tags.length - 5}</span>}
+              </span>
+            )}
           </span>
+          {(v.priority === "high" || v.priority === "urgent") && (
+            <span className="flex-shrink-0 rounded-full border border-red-500/30 px-2 py-0.5 text-[11px] capitalize text-red-300">
+              {v.priority} priority
+            </span>
+          )}
           {v.triage_status && v.triage_status !== "open" && (
             <span className="flex-shrink-0 rounded-full border border-[#333] px-2 py-0.5 text-[11px] capitalize text-[#aaa]">
-              {v.triage_status.replace("_", " ")}
+              {v.triage_status.replace(/_/g, " ")}
             </span>
           )}
           <span

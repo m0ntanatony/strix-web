@@ -16,6 +16,7 @@ agents keep everything they already know and the results land in the same run.
 from __future__ import annotations
 
 import json
+import re
 import secrets
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -30,15 +31,40 @@ if TYPE_CHECKING:
 SEVERITIES = ("critical", "high", "medium", "low", "info")
 
 # Triage states. The engine has no notion of these; they are the operator's.
-STATUSES = ("open", "confirmed", "retesting", "fixed", "duplicate", "false_positive", "accepted")
+STATUSES = (
+    "open",
+    "confirmed",
+    "in_progress",
+    "retesting",
+    "fixed",
+    "duplicate",
+    "false_positive",
+    "accepted",
+)
 
-FOLLOW_UPS = ("retest", "escalate")
+PRIORITIES = ("none", "low", "medium", "high", "urgent")
 
-EDITABLE = ("severity", "status", "title")
+CONFIDENCES = ("tentative", "firm", "certain")
+
+# "ask" is a free-form task: a comment that mentions @strix.
+FOLLOW_UPS = ("retest", "escalate", "ask")
+
+# The scan's markdown sections the operator may rewrite.
+TEXT_FIELDS = ("description", "impact", "technical_analysis", "remediation_steps")
+
+EDITABLE = ("severity", "status", "title", "priority", "confidence", "tags", *TEXT_FIELDS)
+
+# A comment that starts with or contains this hands its text to the scan.
+MENTION = re.compile(r"(?<![\w@])@strix\b", re.IGNORECASE)
 
 _MAX_COMMENT = 10_000
 _MAX_TITLE = 300
+_MAX_TEXT = 50_000
+_MAX_TAGS = 30
+_TAG = re.compile(r"[a-z0-9][a-z0-9._:+-]{0,39}")
 _MAX_ACTIVITY = 500
+# How much of a rewritten section the history keeps, each side of the diff.
+_MAX_LOGGED_TEXT = 20_000
 
 
 class IssueError(Exception):
@@ -112,27 +138,65 @@ def apply_overlay(
             "edited": bool(fields),
             "hidden": is_hidden,
             "edited_at": (edit or {}).get("edited_at"),
-            "original": {k: finding.get(k) for k in fields if k in finding},
+            # A section the scan left empty is recorded too, so "revert" clears it.
+            "original": {k: finding.get(k) for k in fields if k in finding or k in TEXT_FIELDS},
             "activity": activity.get(fid) or [],
         }
         out.append(merged)
     return out
 
 
+_CHOICES = {
+    "severity": SEVERITIES,
+    "status": STATUSES,
+    "priority": PRIORITIES,
+    "confidence": CONFIDENCES,
+}
+
+
 def _clean(key: str, raw: Any) -> Any:
-    if key == "severity":
+    if key in _CHOICES:
         value = str(raw or "").lower().strip()
-        if value not in SEVERITIES:
-            raise IssueError(f"severity must be one of {', '.join(SEVERITIES)}")
+        if value not in _CHOICES[key]:
+            raise IssueError(f"{key} must be one of {', '.join(_CHOICES[key])}")
         return value
-    if key == "status":
-        value = str(raw or "").lower().strip()
-        if value not in STATUSES:
-            raise IssueError(f"status must be one of {', '.join(STATUSES)}")
-        return value
+    if key == "tags":
+        return _clean_tags(raw)
+    if key in TEXT_FIELDS:
+        text = str(raw or "").replace("\r\n", "\n").strip()
+        if len(text) > _MAX_TEXT:
+            raise IssueError(f"Sections are limited to {_MAX_TEXT} characters.")
+        if key == "description" and not text:
+            raise IssueError("The description must not be empty.")
+        return text
     value = " ".join(str(raw or "").split())[:_MAX_TITLE]
     if not value:
         raise IssueError("Title must not be empty.")
+    return value
+
+
+def _clean_tags(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        raise IssueError("tags must be a list.")
+    tags: list[str] = []
+    for item in raw:
+        tag = "-".join(str(item or "").lower().split())
+        if not tag:
+            continue
+        if not _TAG.fullmatch(tag):
+            raise IssueError(
+                f"Invalid tag {tag[:40]!r}: letters, digits and . _ : + - only, up to 40."
+            )
+        if tag not in tags:
+            tags.append(tag)
+    if len(tags) > _MAX_TAGS:
+        raise IssueError(f"At most {_MAX_TAGS} tags.")
+    return tags
+
+
+def _logged(key: str, value: Any) -> Any:
+    if key in TEXT_FIELDS and isinstance(value, str) and len(value) > _MAX_LOGGED_TEXT:
+        return value[:_MAX_LOGGED_TEXT] + "\n…"
     return value
 
 
@@ -153,9 +217,9 @@ def update_issue(
     overlay = read_overlay(data_dir, run)
     before = current or {}
     diff = {
-        key: [before.get(key), value]
+        key: [_logged(key, before.get(key)), _logged(key, value)]
         for key, value in cleaned.items()
-        if before.get(key) != value
+        if (before.get(key) or None) != (value or None)
     }
     stored = {**(overlay["edits"].get(issue_id) or {}), **cleaned, "edited_at": _now()}
     overlay["edits"][issue_id] = stored
@@ -270,11 +334,26 @@ this attempt demonstrated. If it does not escalate past the current severity,
 say so and leave the severity alone."""
 
 
+_ASK = """THE OPERATOR HAS A TASK ABOUT ONE OF YOUR FINDINGS.
+
+{reference}
+
+Their request is below. Do what it asks about this finding, stay inside the
+scope you were given, and update the finding with what you learn. Report only
+what you actually demonstrated."""
+
+
+def mentions_strix(text: str) -> bool:
+    return bool(MENTION.search(text))
+
+
 def follow_up_message(kind: str, finding: dict[str, Any], extra: str = "") -> str:
     """The task to hand to the scan's root agent for ``kind`` on ``finding``."""
     if kind not in FOLLOW_UPS:
         raise IssueError(f"kind must be one of {', '.join(FOLLOW_UPS)}")
-    template = _RETEST if kind == "retest" else _ESCALATE
+    if kind == "ask" and not MENTION.sub("", extra).strip():
+        raise IssueError("Say what the scan should do.")
+    template = {"retest": _RETEST, "escalate": _ESCALATE, "ask": _ASK}[kind]
     message = template.format(reference=_reference(finding))
     note = extra.strip()
     if note:
@@ -283,10 +362,13 @@ def follow_up_message(kind: str, finding: dict[str, Any], extra: str = "") -> st
 
 
 __all__ = [
+    "CONFIDENCES",
     "EDITABLE",
     "FOLLOW_UPS",
+    "PRIORITIES",
     "SEVERITIES",
     "STATUSES",
+    "TEXT_FIELDS",
     "IssueError",
     "add_comment",
     "apply_overlay",
@@ -294,6 +376,7 @@ __all__ = [
     "find_issue",
     "follow_up_message",
     "log_follow_up",
+    "mentions_strix",
     "read_overlay",
     "set_hidden",
     "update_issue",

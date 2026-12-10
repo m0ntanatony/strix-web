@@ -160,6 +160,12 @@ export interface Vulnerability {
   } | null;
   /** Web UI only: the operator's triage status, verbatim. */
   triage_status?: string | null;
+  /** Web UI only: severity as stored, including "info" (which ``severity`` folds into low). */
+  raw_severity?: string | null;
+  /** Web UI only: operator metadata. */
+  tags?: string[];
+  priority?: string | null;
+  confidence?: string | null;
 }
 
 export interface VulnerabilityFilters {

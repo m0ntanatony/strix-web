@@ -233,6 +233,10 @@ function parseOneVulnerability(
     // Web UI: operator edits the server merged into the scan's own finding.
     web: (raw.web as Vulnerability["web"]) ?? null,
     triage_status: edited,
+    raw_severity: asStringOrNull(raw.severity)?.toLowerCase() ?? null,
+    tags: Array.isArray(raw.tags) ? (raw.tags.filter((t) => typeof t === "string") as string[]) : [],
+    priority: asStringOrNull(raw.priority),
+    confidence: asStringOrNull(raw.confidence),
   };
 }
 

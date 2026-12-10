@@ -607,10 +607,19 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                     )
                     self._send_json(HTTPStatus.OK, {"ok": True})
                 elif action == "comment":
-                    entry = issues.add_comment(
-                        state.data_dir, run, issue_id, str(body.get("text") or "")
-                    )
-                    self._send_json(HTTPStatus.OK, {"ok": True, "entry": entry})
+                    text = str(body.get("text") or "")
+                    entry = issues.add_comment(state.data_dir, run, issue_id, text)
+                    result: dict[str, Any] = {"ok": True, "entry": entry}
+                    if issues.mentions_strix(text):
+                        # The comment is kept either way; say if the task was not sent.
+                        try:
+                            task = self._follow_up(
+                                run_dir, issue_id, {"kind": "ask", "instruction": text}
+                            )
+                            result["task"] = task["delivery"]
+                        except (issues.IssueError, LaunchError, ControlUnavailableError) as exc:
+                            result["task_error"] = str(exc)
+                    self._send_json(HTTPStatus.OK, result)
                 elif action == "comment-delete":
                     removed = issues.delete_comment(
                         state.data_dir, run, issue_id, str(body.get("entry") or "")

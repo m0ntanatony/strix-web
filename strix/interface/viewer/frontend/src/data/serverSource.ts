@@ -680,6 +680,7 @@ export async function fetchLiveAgents(runName?: string | null): Promise<LiveAgen
 export const ISSUE_STATUSES = [
   "open",
   "confirmed",
+  "in_progress",
   "retesting",
   "fixed",
   "duplicate",
@@ -691,6 +692,7 @@ export type IssueStatus = (typeof ISSUE_STATUSES)[number];
 export const ISSUE_STATUS_LABELS: Record<IssueStatus, string> = {
   open: "Open",
   confirmed: "Confirmed",
+  in_progress: "In progress",
   retesting: "Retesting",
   fixed: "Fixed",
   duplicate: "Duplicate",
@@ -709,10 +711,20 @@ export interface IssueActivity {
   delivery?: string;
 }
 
+export const ISSUE_PRIORITIES = ["none", "low", "medium", "high", "urgent"] as const;
+export const ISSUE_CONFIDENCES = ["tentative", "firm", "certain"] as const;
+
 export interface IssueChanges {
   severity?: string;
   status?: IssueStatus;
   title?: string;
+  priority?: string;
+  confidence?: string;
+  tags?: string[];
+  description?: string;
+  impact?: string;
+  technical_analysis?: string;
+  remediation_steps?: string;
 }
 
 export async function updateIssue(

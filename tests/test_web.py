@@ -900,6 +900,91 @@ def test_follow_up_resumes_the_same_scan_with_the_task(web: tuple[Client, WebSta
     assert unknown[0] == 400
 
 
+def test_issue_sections_and_metadata_are_editable(web: tuple[Client, WebState]) -> None:
+    client, state = web
+    client.login()
+    _make_run(state.data_dir, "r4")
+
+    def update(changes: dict[str, Any]) -> tuple[int, Any]:
+        return client.post("/api/issues/update", {"run": "r4", "id": "v1", "changes": changes})
+
+    status, body = update(
+        {
+            "impact": "  Steals the session of any user who opens the link.\r\n",
+            "tags": ["XSS", "verified", "xss", "  stored  xss "],
+            "priority": "high",
+            "confidence": "certain",
+        }
+    )
+    assert status == 200, body
+    found = client.get("/api/vulnerabilities?run=r4")[1][0]
+    assert found["impact"] == "Steals the session of any user who opens the link."
+    assert found["tags"] == ["xss", "verified", "stored-xss"]
+    assert (found["priority"], found["confidence"]) == ("high", "certain")
+
+    # Rewriting a section keeps the scan's version for "revert", and the
+    # history keeps both sides for the diff.
+    assert update({"description": "Rewritten by the operator."})[0] == 200
+    found = client.get("/api/vulnerabilities?run=r4")[1][0]
+    assert found["description"] == "Rewritten by the operator."
+    original = found["web"]["original"]["description"]
+    assert original != found["description"]
+    change = found["web"]["activity"][-1]["changes"]["description"]
+    assert change == [original, "Rewritten by the operator."]
+
+    assert update({"description": "   "})[0] == 400
+    assert update({"tags": ["no spaces/slashes"]})[0] == 400
+    assert update({"tags": "xss"})[0] == 400
+    assert update({"priority": "whenever"})[0] == 400
+    assert update({"status": "in_progress"})[0] == 200
+    # Clearing an optional section is allowed; setting a value it already has is not logged.
+    before = len(client.get("/api/vulnerabilities?run=r4")[1][0]["web"]["activity"])
+    assert update({"impact": ""})[0] == 200
+    assert update({"impact": ""})[0] == 200
+    after = client.get("/api/vulnerabilities?run=r4")[1][0]["web"]["activity"]
+    assert len(after) == before + 1
+
+
+def test_a_comment_mentioning_strix_hands_the_scan_a_task(web: tuple[Client, WebState]) -> None:
+    client, state = web
+    client.login()
+    _make_run(state.data_dir, "r5", status="stopped")
+
+    plain = client.post(
+        "/api/issues/comment", {"run": "r5", "id": "v1", "text": "mail@strix.example"}
+    )
+    assert plain[0] == 200 and "task" not in plain[1]
+
+    status, body = client.post(
+        "/api/issues/comment",
+        {"run": "r5", "id": "v1", "text": "@strix check whether the admin panel is reachable too"},
+    )
+    assert status == 200, body
+    assert body["task"] == "resumed"
+    recorded = state.data_dir / "argv.json"
+    _wait(recorded.is_file)
+    argv = recorded.read_text()
+    assert "--resume=r5" in argv
+    assert "THE OPERATOR HAS A TASK" in argv
+    assert "admin panel is reachable" in argv
+
+    # The scan is busy now; a second task is refused but the comment is kept.
+    status, body = client.post(
+        "/api/issues/comment", {"run": "r5", "id": "v1", "text": "@strix and the API"}
+    )
+    assert status == 200
+    assert body.get("task_error") or body.get("task") == "steered"
+    client.post("/api/scans/stop", {"run": "r5"})
+    _wait(lambda: not state.jobs.is_active("r5"))
+    kinds = [e["kind"] for e in client.get("/api/vulnerabilities?run=r5")[1][0]["web"]["activity"]]
+    assert kinds.count("comment") == 3
+    assert kinds.count("task") >= 1
+
+    # A bare mention with nothing to do is just a comment.
+    status, body = client.post("/api/issues/comment", {"run": "r5", "id": "v1", "text": "@strix"})
+    assert status == 200 and "task_error" in body
+
+
 def test_issue_activity_records_edits_and_comments(web: tuple[Client, WebState]) -> None:
     client, state = web
     client.login()
