@@ -116,6 +116,7 @@ def run_web(argv: list[str]) -> int:  # noqa: PLR0915
         trust_proxy=args.trust_proxy,
     )
     httpd = create_server(state, args.host, args.port)
+    state.watcher.start()
 
     stop = threading.Event()
 
@@ -141,6 +142,7 @@ def run_web(argv: list[str]) -> int:  # noqa: PLR0915
 
     stop.wait()
     console.print("\n[dim]Stopping web UI; interrupting scans it started...[/]")
+    state.watcher.stop()
     jobs.shutdown()
     httpd.shutdown()
     httpd.server_close()

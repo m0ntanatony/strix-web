@@ -269,6 +269,10 @@ ignore = [
 # Path is used at runtime by the readers here, not only in annotations.
 "strix/interface/web/stops.py" = ["TC003"]
 "strix/interface/web/scope.py" = ["PLC0415", "PLW2901", "TRY300", "PERF401"]
+# Research lab: Path is used at runtime; validation helpers raise from inside
+# their own try blocks on purpose, and the compose sanitizer collects every
+# reason before refusing, which reads better as loops than comprehensions.
+"strix/interface/web/lab*.py" = ["TC003", "TRY301", "PERF401", "PLR0911", "PLR0912"]
 # Lazy imports inside functions to avoid circular dependency with
 # strix.telemetry / strix.report.dedupe / cvss.
 "strix/tools/notes/tools.py" = ["PLC0415", "TC002"]

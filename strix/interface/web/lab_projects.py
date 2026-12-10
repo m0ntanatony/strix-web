@@ -1,0 +1,687 @@
+"""Open-source projects tracked by the research lab, and the git work behind them.
+
+A project is one upstream repository. The lab keeps a single partial clone of
+it (``--filter=blob:none``: full history, file contents fetched on demand) and
+checks out each version it needs as a git worktree, so the vulnerable and the
+patched version of a project share one object store on disk.
+
+Layout under the data directory:
+
+- ``.web/lab/projects/<id>.json``  the project record
+- ``lab/repos/<id>/``              the clone (no checkout of its own)
+- ``lab/trees/<id>/<slot>-<sha>/`` one worktree per deployed version
+
+Scans bind-mount worktrees into their sandbox from the host, so these paths sit
+under the data directory, which the container mounts at the same path.
+
+Every git call goes through :func:`git` with no shell, a fixed set of
+hardening options, and refs that were validated and resolved to a commit id
+first. Repository URLs are restricted to https (or an existing local checkout).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import logging
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import threading
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+import yaml
+
+
+logger = logging.getLogger(__name__)
+
+_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,47}")
+_REF_RE = re.compile(r"[A-Za-z0-9._/@^~+-]{1,200}")
+_SHA_RE = re.compile(r"[0-9a-f]{7,64}")
+_SLOT_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")
+_ENV_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
+_GIT_TIMEOUT = 600
+_HISTORY_MAX = 50
+DEPLOY_MODES = ("compose", "image", "none")
+_COMPOSE_NAMES = re.compile(r"^(docker-)?compose(\.[\w-]+)*\.ya?ml$", re.IGNORECASE)
+_COMPOSE_SKIP_DIRS = {".git", "node_modules", "vendor", "third_party", ".venv", "dist", "build"}
+
+
+class LabError(ValueError):
+    """A lab request that cannot be carried out; the message is safe to show."""
+
+
+def now_iso() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def min_free_bytes() -> int:
+    try:
+        gigabytes = float(os.environ.get("STRIX_LAB_MIN_FREE_GB", "5"))
+    except ValueError:
+        gigabytes = 5.0
+    return int(max(gigabytes, 0) * 1024**3)
+
+
+def disk_free(path: Path) -> int:
+    return shutil.disk_usage(path).free
+
+
+def require_disk(path: Path, what: str) -> None:
+    """Refuse work that writes gigabytes when the disk is nearly full."""
+    free, needed = disk_free(path), min_free_bytes()
+    if free < needed:
+        raise LabError(
+            f"Not enough disk to {what}: {free / 1024**3:.1f} GB free, the lab keeps at least "
+            f"{needed / 1024**3:.0f} GB (STRIX_LAB_MIN_FREE_GB)."
+        )
+
+
+# -- validation ------------------------------------------------------------------
+
+
+def valid_id(value: str) -> bool:
+    return bool(_ID_RE.fullmatch(value))
+
+
+def valid_slot(value: str) -> bool:
+    return bool(_SLOT_RE.fullmatch(value))
+
+
+def check_ref(ref: str) -> str:
+    """A branch, tag or commit as typed by the operator, before git resolves it."""
+    ref = ref.strip()
+    if not _REF_RE.fullmatch(ref) or ref.startswith("-") or ".." in ref:
+        raise LabError(f"Not a valid git ref: {ref[:80]!r}")
+    return ref
+
+
+def normalize_repo_url(raw: str, *, allow_local: bool) -> str:
+    """An https repository URL (without ``.git``/trailing slash), or a local checkout."""
+    url = raw.strip()
+    if not url or url.startswith("-") or any(ch.isspace() for ch in url) or "\x00" in url:
+        raise LabError("Enter the repository's https URL.")
+    if allow_local and url.startswith("/"):
+        path = Path(url).resolve()
+        if not (path / ".git").exists():
+            raise LabError("That local path is not a git checkout.")
+        return str(path)
+    parts = urlsplit(url)
+    if parts.scheme != "https" or not parts.netloc or parts.username or parts.password:
+        raise LabError("Use an https:// repository URL (no credentials in it).")
+    repo_path = re.sub(r"\.git$", "", parts.path.rstrip("/"))
+    if not re.fullmatch(r"(/[A-Za-z0-9._~-]+){2,6}", repo_path):
+        raise LabError("That does not look like a repository URL.")
+    return f"https://{parts.netloc.lower()}{repo_path}"
+
+
+def same_repo(a: str, b: str) -> bool:
+    def key(url: str) -> str:
+        return re.sub(r"\.git$", "", url.strip().rstrip("/")).lower().removeprefix("https://")
+
+    return key(a) == key(b)
+
+
+def parse_env(raw: Any) -> dict[str, str]:
+    """``KEY=VALUE`` lines (or a mapping) for the deployed app's environment."""
+    items: dict[str, str] = {}
+    if isinstance(raw, dict):
+        pairs = [(str(k), "" if v is None else str(v)) for k, v in raw.items()]
+    else:
+        pairs = []
+        for line in str(raw or "").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            key, sep, value = stripped.partition("=")
+            if not sep:
+                raise LabError(f"Environment line needs KEY=VALUE: {stripped[:60]!r}")
+            pairs.append((key.strip(), value))
+    for key, value in pairs:
+        if not _ENV_KEY_RE.fullmatch(key):
+            raise LabError(f"Invalid environment variable name: {key[:60]!r}")
+        if len(value) > 4096 or "\x00" in value:
+            raise LabError(f"Value of {key} is too long or invalid.")
+        items[key] = value
+    if len(items) > 100:
+        raise LabError("At most 100 environment variables.")
+    return items
+
+
+# -- git -------------------------------------------------------------------------
+
+
+def git(
+    repo: Path | None, *args: str, timeout: int = _GIT_TIMEOUT, allow_file: bool = False
+) -> str:
+    """Run git without a shell. Remote helpers that execute commands are refused."""
+    command = [
+        "git",
+        "-c", "protocol.ext.allow=never",
+        "-c", f"protocol.file.allow={'always' if allow_file else 'never'}",
+        "-c", "core.hooksPath=/dev/null",
+        "-c", "advice.detachedHead=false",
+    ]  # fmt: skip
+    if repo is not None:
+        command += ["-C", str(repo)]
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", "/tmp"),  # noqa: S108 - git only needs some HOME
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_ASKPASS": "/bin/false",
+        "LC_ALL": "C",
+    }
+    try:
+        result = subprocess.run(  # noqa: S603 - fixed binary, validated arguments
+            [*command, *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise LabError(f"git {args[0]} timed out") from exc
+    except FileNotFoundError as exc:
+        raise LabError("git is not installed") from exc
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip().splitlines()
+        raise LabError(f"git {args[0]} failed: {detail[-1] if detail else result.returncode}")
+    return result.stdout
+
+
+class Projects:
+    """The project records, their clones and worktrees."""
+
+    def __init__(self, data_dir: Path, *, allow_local_repos: bool | None = None) -> None:
+        self.data_dir = data_dir
+        self.records_dir = data_dir / ".web" / "lab" / "projects"
+        self.repos_dir = data_dir / "lab" / "repos"
+        self.trees_dir = data_dir / "lab" / "trees"
+        for directory in (self.records_dir, self.repos_dir, self.trees_dir):
+            directory.mkdir(parents=True, exist_ok=True)
+        if allow_local_repos is None:
+            allow_local_repos = os.environ.get("STRIX_LAB_ALLOW_LOCAL_REPOS") == "1"
+        self.allow_local_repos = allow_local_repos
+        self._lock = threading.RLock()
+        self._repo_locks: dict[str, threading.Lock] = {}
+        self._recover()
+
+    # -- records ---------------------------------------------------------------
+
+    def _path(self, project_id: str) -> Path:
+        return self.records_dir / f"{project_id}.json"
+
+    def get(self, project_id: str) -> dict[str, Any] | None:
+        if not valid_id(project_id):
+            return None
+        try:
+            data = json.loads(self._path(project_id).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def require(self, project_id: str) -> dict[str, Any]:
+        project = self.get(project_id)
+        if project is None:
+            raise LabError("Unknown project.")
+        return project
+
+    def all(self) -> list[dict[str, Any]]:
+        out = []
+        for path in sorted(self.records_dir.glob("*.json")):
+            project = self.get(path.stem)
+            if project is not None:
+                out.append(project)
+        out.sort(key=lambda p: str(p.get("created") or ""), reverse=True)
+        return out
+
+    def save(self, project: dict[str, Any]) -> None:
+        with self._lock:
+            path = self._path(project["id"])
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(project, indent=2), encoding="utf-8")
+            tmp.replace(path)
+
+    def update(self, project_id: str, mutate: Any) -> dict[str, Any]:
+        """Apply ``mutate(project)`` under the lock and save the result."""
+        with self._lock:
+            project = self.require(project_id)
+            mutate(project)
+            self.save(project)
+            return project
+
+    def _recover(self) -> None:
+        """Work interrupted by a server restart cannot still be in progress."""
+        for project in self.all():
+            changed = False
+            if project.get("state") == "cloning":
+                project.update(state="error", error="Interrupted by a server restart.")
+                changed = True
+            for deployment in (project.get("deployments") or {}).values():
+                if deployment.get("state") in {"deploying", "stopping"}:
+                    deployment.update(state="failed", error="Interrupted by a server restart.")
+                    changed = True
+            if changed:
+                self.save(project)
+
+    # -- create / clone ----------------------------------------------------------
+
+    def create(self, body: dict[str, Any]) -> dict[str, Any]:
+        repo_url = normalize_repo_url(
+            str(body.get("repo_url") or ""), allow_local=self.allow_local_repos
+        )
+        for existing in self.all():
+            if same_repo(existing.get("repo_url", ""), repo_url):
+                raise LabError(f"This repository is already the project '{existing['name']}'.")
+        require_disk(self.data_dir, "clone a repository")
+        base = re.sub(r"[^a-z0-9]+", "-", repo_url.rsplit("/", 1)[-1].lower()).strip("-")[:30]
+        project_id = f"{base or 'project'}-{secrets.token_hex(2)}"
+        name = " ".join(str(body.get("name") or "").split())[:80] or repo_url.rsplit("/", 1)[-1]
+        project: dict[str, Any] = {
+            "id": project_id,
+            "name": name,
+            "repo_url": repo_url,
+            "state": "cloning",
+            "error": None,
+            "default_branch": None,
+            "created": now_iso(),
+            "deploy": {
+                "mode": "none",
+                "compose_file": None,
+                "entry_service": None,
+                "port": None,
+                "image": None,
+                "env": {},
+                "auto_teardown": True,
+            },
+            "deployments": {},
+            "watch": {
+                "enabled": False,
+                "interval_hours": 6,
+                "branch": None,
+                "last_reviewed": None,
+                "last_checked": None,
+                "security_only": False,
+                "per_scan_budget": 5.0,
+                "daily_budget": 20.0,
+                "deploy": False,
+                "history": [],
+            },
+        }
+        self.save(project)
+        threading.Thread(
+            target=self._clone, args=(project_id,), name=f"lab-clone-{project_id}", daemon=True
+        ).start()
+        return project
+
+    def _clone(self, project_id: str) -> None:
+        project = self.require(project_id)
+        repo = self.repo_dir(project_id)
+        local = project["repo_url"].startswith("/")
+        try:
+            if repo.exists():
+                shutil.rmtree(repo)
+            git(None, "clone", "--filter=blob:none", "--no-checkout", "--no-recurse-submodules",
+                "--", project["repo_url"], str(repo), allow_file=local)  # fmt: skip
+            branch = self.default_branch(project_id)
+        except LabError as exc:
+            logger.warning("lab clone of %s failed: %s", project_id, exc)
+            message = str(exc)
+            self.update(project_id, lambda p: p.update(state="error", error=message))
+            return
+        self.update(
+            project_id, lambda p: p.update(state="ready", error=None, default_branch=branch)
+        )
+
+    def reclone(self, project_id: str) -> dict[str, Any]:
+        project = self.require(project_id)
+        if project.get("state") == "cloning":
+            raise LabError("Already cloning.")
+        require_disk(self.data_dir, "clone a repository")
+        project = self.update(project_id, lambda p: p.update(state="cloning", error=None))
+        threading.Thread(target=self._clone, args=(project_id,), daemon=True).start()
+        return project
+
+    def set_config(self, project_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Change the name, deployment recipe or watch settings."""
+        deploy = body.get("deploy")
+        watch = body.get("watch")
+
+        def mutate(project: dict[str, Any]) -> None:
+            if "name" in body:
+                name = " ".join(str(body.get("name") or "").split())[:80]
+                if name:
+                    project["name"] = name
+            if isinstance(deploy, dict):
+                project["deploy"] = {**project.get("deploy", {}), **_clean_deploy(deploy)}
+            if isinstance(watch, dict):
+                project["watch"] = {**project.get("watch", {}), **_clean_watch(watch)}
+
+        return self.update(project_id, mutate)
+
+    def delete(self, project_id: str) -> None:
+        project = self.require(project_id)
+        for deployment in (project.get("deployments") or {}).values():
+            if deployment.get("state") in {"up", "deploying"}:
+                raise LabError("Tear down the project's deployments first.")
+        with contextlib.suppress(FileNotFoundError):
+            self._path(project_id).unlink()
+        for directory in (self.trees_dir / project_id, self.repo_dir(project_id)):
+            if directory.exists():
+                shutil.rmtree(directory, ignore_errors=True)
+
+    # -- git helpers -------------------------------------------------------------
+
+    def repo_dir(self, project_id: str) -> Path:
+        return self.repos_dir / project_id
+
+    def repo_lock(self, project_id: str) -> threading.Lock:
+        with self._lock:
+            return self._repo_locks.setdefault(project_id, threading.Lock())
+
+    def _ready_repo(self, project_id: str) -> Path:
+        project = self.require(project_id)
+        state = project.get("state")
+        if state == "cloning":
+            raise LabError("The repository is still being cloned.")
+        if state != "ready":
+            raise LabError("The repository clone failed; clone it again.")
+        return self.repo_dir(project_id)
+
+    def default_branch(self, project_id: str) -> str | None:
+        repo = self.repo_dir(project_id)
+        with contextlib.suppress(LabError):
+            head = git(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD").strip()
+            return head.removeprefix("origin/") or None
+        with contextlib.suppress(LabError):
+            return git(repo, "symbolic-ref", "--short", "HEAD").strip() or None
+        return None
+
+    def fetch(self, project_id: str) -> None:
+        repo = self._ready_repo(project_id)
+        local = self.require(project_id)["repo_url"].startswith("/")
+        with self.repo_lock(project_id):
+            git(repo, "fetch", "--prune", "--tags", "--no-recurse-submodules", "origin",
+                allow_file=local)  # fmt: skip
+
+    def resolve(self, project_id: str, ref: str) -> str:
+        """The full commit id for a branch, tag, commit or ``<sha>^``."""
+        repo = self._ready_repo(project_id)
+        ref = check_ref(ref)
+        candidates = [ref]
+        if not _SHA_RE.fullmatch(ref) and "^" not in ref and "~" not in ref:
+            candidates.insert(0, f"origin/{ref}")
+        for candidate in candidates:
+            with contextlib.suppress(LabError):
+                return git(repo, "rev-parse", "--verify", "--end-of-options",
+                           f"{candidate}^{{commit}}").strip()  # fmt: skip
+        raise LabError(f"'{ref}' is not a commit in this repository (try fetching first).")
+
+    def list_refs(self, project_id: str) -> dict[str, Any]:
+        repo = self._ready_repo(project_id)
+        out = git(repo, "for-each-ref", "--sort=-creatordate", "--count=300",
+                  "--format=%(refname)\t%(objectname)\t%(creatordate:iso-strict)",
+                  "refs/tags", "refs/remotes/origin")  # fmt: skip
+        tags, branches = [], []
+        for line in out.splitlines():
+            refname, sha, date = [*line.split("\t"), "", ""][:3]
+            if refname.startswith("refs/tags/"):
+                tags.append({"name": refname[10:], "sha": sha, "date": date})
+            elif refname.startswith("refs/remotes/origin/") and not refname.endswith("/HEAD"):
+                branches.append({"name": refname[20:], "sha": sha, "date": date})
+        return {
+            "default_branch": self.require(project_id).get("default_branch"),
+            "tags": tags[:150],
+            "branches": branches[:150],
+        }
+
+    def commit_info(self, project_id: str, sha: str) -> dict[str, Any]:
+        repo = self._ready_repo(project_id)
+        out = git(repo, "show", "-s", "--format=%H%x00%P%x00%an%x00%aI%x00%s%x00%b",
+                  "--end-of-options", sha)  # fmt: skip
+        full, parents, author, date, subject, body = (out.split("\x00") + [""] * 6)[:6]
+        return {
+            "sha": full.strip(),
+            "parents": parents.split(),
+            "author": author,
+            "date": date,
+            "subject": subject,
+            "body": body.strip()[:4000],
+        }
+
+    def patch_text(self, project_id: str, sha: str, *, max_chars: int = 12_000) -> str:
+        """The fix as a reviewer reads it: stat, then the diff, truncated."""
+        repo = self._ready_repo(project_id)
+        text = git(repo, "show", "--stat", "--patch", "--format=commit %H%n%s%n%n%b",
+                   "--no-color", "--end-of-options", sha)  # fmt: skip
+        if len(text) > max_chars:
+            text = text[:max_chars] + f"\n... (truncated; full patch: git show {sha})"
+        return text
+
+    def commits_since(self, project_id: str, base: str, head: str) -> list[dict[str, Any]]:
+        """Commits in ``base..head`` (oldest first) with the files each touches."""
+        repo = self._ready_repo(project_id)
+        out = git(repo, "log", "--reverse", "--no-merges", "--max-count=200", "--name-only",
+                  "--format=%x01%H%x00%an%x00%aI%x00%s%x00%b%x02", "--end-of-options",
+                  f"{base}..{head}")  # fmt: skip
+        commits = []
+        for chunk in out.split("\x01")[1:]:
+            header, _, files = chunk.partition("\x02")
+            sha, author, date, subject, body = (header.split("\x00") + [""] * 5)[:5]
+            commits.append(
+                {
+                    "sha": sha,
+                    "author": author,
+                    "date": date,
+                    "subject": subject,
+                    "body": body.strip()[:2000],
+                    "files": [f for f in files.strip().splitlines() if f.strip()],
+                }
+            )
+        return commits
+
+    # -- worktrees -------------------------------------------------------------
+
+    def tree_path(self, project_id: str, slot: str, sha: str) -> Path:
+        return self.trees_dir / project_id / f"{slot}-{sha[:12]}"
+
+    def checkout(self, project_id: str, slot: str, sha: str) -> Path:
+        """A worktree of ``sha`` for ``slot`` (reused when it already exists)."""
+        if not valid_slot(slot) or not _SHA_RE.fullmatch(sha):
+            raise LabError("Invalid slot or commit.")
+        repo = self._ready_repo(project_id)
+        path = self.tree_path(project_id, slot, sha)
+        with self.repo_lock(project_id):
+            if (path / ".git").exists():
+                return path
+            require_disk(self.data_dir, "check out a version")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            git(repo, "worktree", "prune")
+            git(repo, "worktree", "add", "--detach", "--force", str(path), sha)
+        return path
+
+    def remove_tree(self, project_id: str, path: Path) -> None:
+        root = (self.trees_dir / project_id).resolve()
+        resolved = path.resolve()
+        if root not in resolved.parents:
+            return
+        with self.repo_lock(project_id):
+            with contextlib.suppress(LabError):
+                git(self.repo_dir(project_id), "worktree", "remove", "--force", str(resolved))
+            if resolved.exists():
+                shutil.rmtree(resolved, ignore_errors=True)
+            with contextlib.suppress(LabError):
+                git(self.repo_dir(project_id), "worktree", "prune")
+
+    def record_watch(self, project_id: str, entry: dict[str, Any], **changes: Any) -> None:
+        def mutate(project: dict[str, Any]) -> None:
+            watch = project.setdefault("watch", {})
+            watch.update(changes)
+            history = [entry, *(watch.get("history") or [])]
+            watch["history"] = history[:_HISTORY_MAX]
+
+        self.update(project_id, mutate)
+
+
+# -- compose discovery -------------------------------------------------------------
+
+
+def detect_compose(projects: Projects, project_id: str, sha: str) -> list[dict[str, Any]]:
+    """Compose files at a commit, with the services that publish a port.
+
+    Read straight from git, so no checkout is needed. Only a hint to pre-fill
+    the form: a deployment renders the file with ``docker compose config``.
+    """
+    repo = projects.repo_dir(project_id)
+    listing = git(repo, "ls-tree", "-r", "--name-only", "--end-of-options", sha)
+    candidates = []
+    for path in listing.splitlines():
+        parts = path.split("/")
+        if len(parts) > 4 or any(p in _COMPOSE_SKIP_DIRS for p in parts[:-1]):
+            continue
+        if _COMPOSE_NAMES.match(parts[-1]):
+            candidates.append(path)
+    candidates.sort(key=lambda f: (f.count("/"), "override" in f, f))
+    found: list[dict[str, Any]] = []
+    for path in candidates[:20]:
+        with contextlib.suppress(LabError):
+            content = git(repo, "show", "--end-of-options", f"{sha}:{path}", timeout=60)
+            services = _compose_services(content)
+            if services is not None:
+                found.append({"file": path, "services": services})
+    return found
+
+
+def _compose_services(content: str) -> list[dict[str, Any]] | None:
+    if len(content) > 512 * 1024:
+        return None
+    try:
+        doc = yaml.safe_load(content)
+    except yaml.YAMLError:
+        return None
+    services = doc.get("services") if isinstance(doc, dict) else None
+    if not isinstance(services, dict):
+        return None
+    out = []
+    for name, raw in services.items():
+        spec = raw if isinstance(raw, dict) else {}
+        ports = [p for p in (_container_port(item) for item in spec.get("ports") or []) if p]
+        out.append(
+            {
+                "name": str(name),
+                "ports": ports,
+                "image": spec.get("image") if isinstance(spec.get("image"), str) else None,
+                "build": bool(spec.get("build")),
+            }
+        )
+    return out
+
+
+def _container_port(item: Any) -> int | None:
+    if isinstance(item, dict):
+        raw = item.get("target")
+    else:
+        text = re.sub(r"\$\{[^}:]*:?-?([^}]*)\}", r"\1", str(item)).split("/")[0]
+        raw = text.rsplit(":", 1)[-1].split("-")[0]
+    try:
+        port = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return port if 0 < port < 65536 else None
+
+
+def _clean_deploy(body: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    if "mode" in body:
+        mode = str(body.get("mode") or "none")
+        if mode not in DEPLOY_MODES:
+            raise LabError(f"Deployment mode must be one of {', '.join(DEPLOY_MODES)}.")
+        out["mode"] = mode
+    if "compose_file" in body:
+        compose_file = str(body.get("compose_file") or "").strip() or None
+        if compose_file and (
+            compose_file.startswith(("/", "-")) or ".." in Path(compose_file).parts
+            or not _COMPOSE_NAMES.match(Path(compose_file).name)
+        ):  # fmt: skip
+            raise LabError("Pick a compose file inside the repository.")
+        out["compose_file"] = compose_file
+    if "entry_service" in body:
+        service = str(body.get("entry_service") or "").strip() or None
+        if service and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", service):
+            raise LabError("Invalid service name.")
+        out["entry_service"] = service
+    if "port" in body:
+        raw = body.get("port")
+        port: int | None = None
+        if raw not in (None, ""):
+            try:
+                port = int(str(raw))
+            except ValueError as exc:
+                raise LabError("Port must be a number.") from exc
+            if not 0 < port < 65536:
+                raise LabError("Port must be between 1 and 65535.")
+        out["port"] = port
+    if "image" in body:
+        image = str(body.get("image") or "").strip() or None
+        if image and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}", image):
+            raise LabError("Invalid image name.")
+        out["image"] = image
+    if "env" in body:
+        out["env"] = parse_env(body.get("env"))
+    if "auto_teardown" in body:
+        out["auto_teardown"] = bool(body.get("auto_teardown"))
+    return out
+
+
+def _clean_watch(body: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    if "enabled" in body:
+        out["enabled"] = bool(body.get("enabled"))
+    for key in ("security_only", "deploy"):
+        if key in body:
+            out[key] = bool(body.get(key))
+    if "branch" in body:
+        branch = str(body.get("branch") or "").strip() or None
+        out["branch"] = check_ref(branch) if branch else None
+    if "interval_hours" in body:
+        try:
+            hours = float(str(body.get("interval_hours")))
+        except ValueError as exc:
+            raise LabError("Interval must be a number of hours.") from exc
+        if not 0.25 <= hours <= 24 * 7:
+            raise LabError("Interval must be between 15 minutes and a week.")
+        out["interval_hours"] = hours
+    for key in ("per_scan_budget", "daily_budget"):
+        if key in body:
+            try:
+                value = float(str(body.get(key)))
+            except ValueError as exc:
+                raise LabError("Budgets must be numbers.") from exc
+            if not 0 < value <= 10_000:
+                raise LabError("Budgets must be positive.")
+            out[key] = value
+    return out
+
+
+__all__ = [
+    "DEPLOY_MODES",
+    "LabError",
+    "Projects",
+    "check_ref",
+    "detect_compose",
+    "disk_free",
+    "git",
+    "normalize_repo_url",
+    "now_iso",
+    "parse_env",
+    "require_disk",
+    "same_repo",
+    "valid_id",
+    "valid_slot",
+]

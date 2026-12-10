@@ -1,0 +1,180 @@
+"""HTTP routes of the research lab (``/api/lab/...``).
+
+The web server authenticates and checks the origin first, then hands lab
+paths here. Each handler returns ``(status, payload)``.
+"""
+
+from __future__ import annotations
+
+from http import HTTPStatus
+from typing import TYPE_CHECKING, Any
+
+from strix.interface.web.jobs import LaunchError
+from strix.interface.web.lab_deploy import DeployRefusedError
+from strix.interface.web.lab_projects import (
+    LabError,
+    detect_compose,
+    disk_free,
+    min_free_bytes,
+    valid_slot,
+)
+
+
+if TYPE_CHECKING:
+    from strix.interface.web.lab import Lab
+    from strix.interface.web.lab_watch import Watcher
+
+Response = tuple[HTTPStatus, Any]
+
+
+def _project_summary(lab: Lab, project: dict[str, Any]) -> dict[str, Any]:
+    runs = _project_runs(lab, project["id"])
+    watch = project.get("watch") or {}
+    return {
+        "id": project["id"],
+        "name": project["name"],
+        "repo_url": project["repo_url"],
+        "state": project.get("state"),
+        "error": project.get("error"),
+        "default_branch": project.get("default_branch"),
+        "deploy_mode": (project.get("deploy") or {}).get("mode"),
+        "deployments": {
+            slot: {k: d.get(k) for k in ("state", "sha", "url", "error")}
+            for slot, d in (project.get("deployments") or {}).items()
+        },
+        "watch": {
+            "enabled": bool(watch.get("enabled")),
+            "branch": watch.get("branch"),
+            "last_reviewed": watch.get("last_reviewed"),
+            "last_checked": watch.get("last_checked"),
+        },
+        "runs": len(runs),
+        "active_runs": sum(1 for r in runs if r["active"]),
+        "created": project.get("created"),
+    }
+
+
+def _project_runs(lab: Lab, project_id: str) -> list[dict[str, Any]]:
+    out = []
+    for path in sorted(
+        lab.jobs.jobs_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True
+    ):
+        job = lab.jobs.read_job(path.stem) or {}
+        meta = (job.get("request") or {}).get("lab") or {}
+        if meta.get("project") != project_id:
+            continue
+        out.append(
+            {
+                "run": path.stem,
+                "title": lab.jobs.title_of(path.stem, job),
+                "kind": meta.get("kind"),
+                "state": job.get("state"),
+                "active": lab.jobs.is_active(path.stem),
+                "error": job.get("error"),
+                "started_at": job.get("started_at"),
+                "slots": meta.get("slots"),
+                "advisory_id": meta.get("advisory_id"),
+            }
+        )
+    return out
+
+
+def _disk(lab: Lab) -> dict[str, Any]:
+    return {"free": disk_free(lab.data_dir), "minimum": min_free_bytes()}
+
+
+def handle_get(lab: Lab, path: str, query: dict[str, list[str]]) -> Response:
+    def arg(name: str) -> str:
+        return (query.get(name) or [""])[0]
+
+    try:
+        if path == "/api/lab":
+            projects = [_project_summary(lab, p) for p in lab.projects.all()]
+            return HTTPStatus.OK, {"projects": projects, "disk": _disk(lab)}
+        project_id = arg("id")
+        project = lab.projects.require(project_id)
+        if path == "/api/lab/project":
+            for slot, deployment in (project.get("deployments") or {}).items():
+                if deployment.get("state") == "up":
+                    deployment["containers"] = lab.deployer.status(project_id, slot)
+            return HTTPStatus.OK, {
+                "project": project,
+                "summary": _project_summary(lab, project),
+                "runs": _project_runs(lab, project_id),
+                "disk": _disk(lab),
+            }
+        if path == "/api/lab/refs":
+            return HTTPStatus.OK, lab.projects.list_refs(project_id)
+        if path == "/api/lab/compose":
+            ref = arg("ref") or project.get("default_branch") or "HEAD"
+            sha = lab.projects.resolve(project_id, ref)
+            return HTTPStatus.OK, {
+                "sha": sha,
+                "candidates": detect_compose(lab.projects, project_id, sha),
+            }
+        if path == "/api/lab/deploy-log":
+            slot = arg("slot")
+            if not valid_slot(slot):
+                return HTTPStatus.BAD_REQUEST, {"error": "invalid slot"}
+            return HTTPStatus.OK, {
+                "log": lab.deployer.read_log(project_id, slot),
+                "app_log": lab.deployer.app_logs(project_id, slot) if arg("app") == "1" else None,
+            }
+    except LabError as exc:
+        return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+    return HTTPStatus.NOT_FOUND, {"error": "unknown endpoint"}
+
+
+def handle_post(lab: Lab, watcher: Watcher, path: str, body: dict[str, Any]) -> Response:
+    try:
+        if path == "/api/lab/projects/create":
+            return HTTPStatus.OK, {"ok": True, "project": lab.projects.create(body)}
+        if path == "/api/lab/advisory":
+            return HTTPStatus.OK, lab.resolve_advisory(str(body.get("query") or ""))
+        project_id = str(body.get("id") or "")
+        lab.projects.require(project_id)
+        if path == "/api/lab/projects/update":
+            return HTTPStatus.OK, {"ok": True, "project": lab.projects.set_config(project_id, body)}
+        if path == "/api/lab/projects/delete":
+            lab.projects.delete(project_id)
+            return HTTPStatus.OK, {"ok": True}
+        if path == "/api/lab/projects/reclone":
+            return HTTPStatus.OK, {"ok": True, "project": lab.projects.reclone(project_id)}
+        if path == "/api/lab/projects/fetch":
+            lab.projects.fetch(project_id)
+            return HTTPStatus.OK, {"ok": True}
+        if path == "/api/lab/deploy":
+            slot = str(body.get("slot") or "target")
+            if not valid_slot(slot):
+                return HTTPStatus.BAD_REQUEST, {"error": "invalid slot"}
+            sha = lab.projects.resolve(project_id, str(body.get("ref") or "HEAD"))
+            lab.deployer.deploy(project_id, slot, sha)
+            return HTTPStatus.OK, {"ok": True}
+        if path == "/api/lab/teardown":
+            slot = str(body.get("slot") or "")
+            if lab.slot_users(project_id, slot):
+                return HTTPStatus.CONFLICT, {"error": "A running scan still uses this deployment."}
+            lab.deployer.teardown(project_id, slot)
+            return HTTPStatus.OK, {"ok": True}
+        if path == "/api/lab/launch":
+            kind = str(body.get("kind") or "")
+            if kind == "one_day":
+                run = lab.launch_one_day(project_id, body)
+            elif kind == "zero_day":
+                run = lab.launch_zero_day(project_id, body)
+            else:
+                return HTTPStatus.BAD_REQUEST, {"error": "kind must be one_day or zero_day"}
+            return HTTPStatus.OK, {"ok": True, "run": run}
+        if path == "/api/lab/watch":
+            project = watcher.enable(project_id, bool(body.get("enabled")))
+            return HTTPStatus.OK, {"ok": True, "project": project}
+        if path == "/api/lab/watch/check":
+            return HTTPStatus.OK, {"ok": True, "entry": watcher.check(project_id)}
+    except DeployRefusedError as exc:
+        return HTTPStatus.BAD_REQUEST, {"error": str(exc), "reasons": exc.reasons}
+    except (LabError, LaunchError) as exc:
+        return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+    return HTTPStatus.NOT_FOUND, {"error": "unknown endpoint"}
+
+
+__all__ = ["handle_get", "handle_post"]

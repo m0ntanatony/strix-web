@@ -1,0 +1,222 @@
+import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { AlertTriangle, ChevronRight, Eye, FlaskConical, GitBranch, HardDrive, Loader2, Plus, Server } from "lucide-react";
+import { createLabProject, fetchLab, type LabDisk, type LabProjectSummary } from "@/data/serverSource";
+import { inputClass } from "@/components/web/LaunchScanView";
+import { cn } from "@/lib/utils";
+import LabProjectView from "./LabProject";
+
+/**
+ * The research lab: open-source projects the operator hunts 0-days and
+ * 1-days in. Each project is a repository the server clones; its versions run
+ * privately on a Docker network only the scan's sandbox joins.
+ */
+export default function LabView({
+  onOpenRun,
+  onLaunched,
+}: {
+  onOpenRun: (run: string) => void;
+  onLaunched: (run: string) => void;
+}) {
+  const [selected, setSelected] = useState<string | null>(null);
+
+  if (selected) {
+    return (
+      <LabProjectView
+        id={selected}
+        onBack={() => setSelected(null)}
+        onOpenRun={onOpenRun}
+        onLaunched={onLaunched}
+        onDeleted={() => setSelected(null)}
+      />
+    );
+  }
+  return <ProjectList onOpen={setSelected} />;
+}
+
+export function formatBytes(bytes: number): string {
+  const gb = bytes / 1024 ** 3;
+  return gb >= 1 ? `${gb.toFixed(1)} GB` : `${Math.round(bytes / 1024 ** 2)} MB`;
+}
+
+export function DiskWarning({ disk }: { disk: LabDisk | null }) {
+  if (!disk || disk.free >= disk.minimum) return null;
+  return (
+    <div className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/[0.06] px-3 py-2 text-[13px] text-amber-200">
+      <HardDrive className="mt-0.5 h-4 w-4 flex-shrink-0" />
+      <span>
+        Only {formatBytes(disk.free)} free. The lab needs at least {formatBytes(disk.minimum)} to clone or deploy
+        (STRIX_LAB_MIN_FREE_GB). Free some space first.
+      </span>
+    </div>
+  );
+}
+
+function ProjectList({ onOpen }: { onOpen: (id: string) => void }) {
+  const [projects, setProjects] = useState<LabProjectSummary[] | null>(null);
+  const [disk, setDisk] = useState<LabDisk | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [repoUrl, setRepoUrl] = useState("");
+  const [name, setName] = useState("");
+  const [adding, setAdding] = useState(false);
+  const [addError, setAddError] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      const data = await fetchLab();
+      setProjects(data.projects);
+      setDisk(data.disk);
+      setLoadError(null);
+    } catch {
+      setLoadError("Could not load the lab.");
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+    const timer = window.setInterval(() => void load(), 4000);
+    return () => window.clearInterval(timer);
+  }, [load]);
+
+  const add = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!repoUrl.trim() || adding) return;
+    setAdding(true);
+    setAddError(null);
+    const res = await createLabProject(repoUrl.trim(), name.trim() || undefined);
+    setAdding(false);
+    if (!res.ok) {
+      setAddError(res.error);
+      return;
+    }
+    setRepoUrl("");
+    setName("");
+    const project = res.data.project as { id: string } | undefined;
+    if (project?.id) onOpen(project.id);
+    else void load();
+  };
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="flex items-center gap-2 text-2xl font-semibold text-white">
+          <FlaskConical className="h-6 w-6 text-emerald-400" /> Research lab
+        </h1>
+        <p className="mt-1 max-w-3xl text-sm text-[#888]">
+          Hunt 0-days and 1-days in open-source software. The lab clones a project, runs the versions you pick on a
+          private Docker network, and points the agents at the source and those instances only.
+        </p>
+      </div>
+
+      <DiskWarning disk={disk} />
+
+      <form onSubmit={add} className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-4">
+        <div className="mb-3 text-sm font-medium text-white">Add a project</div>
+        <div className="flex flex-col gap-2 sm:flex-row">
+          <input
+            value={repoUrl}
+            onChange={(e) => setRepoUrl(e.target.value)}
+            placeholder="https://github.com/org/project"
+            className={cn(inputClass, "sm:flex-[2]")}
+            aria-label="Repository URL"
+          />
+          <input
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="Name (optional)"
+            className={cn(inputClass, "sm:flex-1")}
+            aria-label="Project name"
+          />
+          <button
+            type="submit"
+            disabled={!repoUrl.trim() || adding}
+            className="inline-flex flex-shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-lg bg-white px-4 py-2 text-sm font-medium text-black transition-opacity hover:opacity-90 disabled:opacity-40"
+          >
+            {adding ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />} Add
+          </button>
+        </div>
+        {addError && <p className="mt-2 text-[13px] text-red-400">{addError}</p>}
+      </form>
+
+      {loadError && <p className="text-sm text-red-400">{loadError}</p>}
+
+      {projects && projects.length === 0 && (
+        <p className="py-10 text-center text-sm text-[#666]">No projects yet. Add a repository to start.</p>
+      )}
+
+      <div className="grid gap-3 md:grid-cols-2">
+        {(projects ?? []).map((p) => (
+          <ProjectCard key={p.id} project={p} onOpen={() => onOpen(p.id)} />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function ProjectCard({ project, onOpen }: { project: LabProjectSummary; onOpen: () => void }) {
+  const deployments = Object.entries(project.deployments);
+  const up = deployments.filter(([, d]) => d.state === "up").length;
+  return (
+    <button
+      onClick={onOpen}
+      className="group flex flex-col gap-3 rounded-xl border border-white/[0.08] bg-white/[0.02] p-4 text-left transition-colors hover:border-white/20 hover:bg-white/[0.04]"
+    >
+      <div className="flex items-start gap-2">
+        <div className="min-w-0 flex-1">
+          <div className="truncate text-[15px] font-medium text-white">{project.name}</div>
+          <div className="truncate font-mono text-[12px] text-[#666]">{project.repo_url}</div>
+        </div>
+        <ChevronRight className="h-4 w-4 flex-shrink-0 text-[#555] transition-colors group-hover:text-white" />
+      </div>
+      <div className="flex flex-wrap items-center gap-2 text-[11px]">
+        {project.state !== "ready" ? (
+          <Badge tone={project.state === "error" ? "red" : "amber"}>
+            {project.state === "cloning" ? (
+              <>
+                <Loader2 className="h-3 w-3 animate-spin" /> cloning
+              </>
+            ) : (
+              <>
+                <AlertTriangle className="h-3 w-3" /> clone failed
+              </>
+            )}
+          </Badge>
+        ) : (
+          <Badge tone="neutral">
+            <GitBranch className="h-3 w-3" /> {project.default_branch ?? "?"}
+          </Badge>
+        )}
+        <Badge tone={project.deploy_mode === "none" ? "neutral" : "sky"}>
+          <Server className="h-3 w-3" />
+          {project.deploy_mode === "none" ? "source only" : `${project.deploy_mode}${up ? ` · ${up} up` : ""}`}
+        </Badge>
+        {project.watch.enabled && (
+          <Badge tone="emerald">
+            <Eye className="h-3 w-3" /> watching
+          </Badge>
+        )}
+        <span className="ml-auto text-[#666]">
+          {project.runs} run{project.runs === 1 ? "" : "s"}
+          {project.active_runs > 0 && <span className="text-emerald-400"> · {project.active_runs} active</span>}
+        </span>
+      </div>
+    </button>
+  );
+}
+
+export function Badge({
+  tone,
+  children,
+}: {
+  tone: "neutral" | "sky" | "emerald" | "amber" | "red" | "purple";
+  children: React.ReactNode;
+}) {
+  const tones = {
+    neutral: "bg-white/[0.06] text-[#aaa]",
+    sky: "bg-sky-500/10 text-sky-300",
+    emerald: "bg-emerald-500/10 text-emerald-300",
+    amber: "bg-amber-500/10 text-amber-300",
+    red: "bg-red-500/10 text-red-300",
+    purple: "bg-purple-500/10 text-purple-300",
+  };
+  return <span className={cn("inline-flex items-center gap-1 rounded px-1.5 py-0.5", tones[tone])}>{children}</span>;
+}

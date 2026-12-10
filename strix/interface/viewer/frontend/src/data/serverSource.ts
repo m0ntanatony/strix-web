@@ -212,6 +212,8 @@ export interface RunListEntry {
   resumable?: boolean;
   /** Web UI only: display title given at launch (e.g. the program name). */
   title?: string | null;
+  /** Web UI only: set when the research lab launched this run. */
+  lab?: LabRunMeta | null;
   target: string | null;
   scan_mode: string | null;
   status: string | null;
@@ -221,8 +223,20 @@ export interface RunListEntry {
   severity_counts: RunSeverityCounts;
 }
 
+export interface LabRunMeta {
+  project: string;
+  project_name: string;
+  repo_url: string;
+  kind: string;
+  slots: Record<string, string>;
+  urls: Record<string, string | null>;
+  deployed: boolean;
+}
+
 export interface PendingJob {
   title?: string | null;
+  error?: string | null;
+  lab?: LabRunMeta | null;
   name: string;
   target: string | null;
   scan_mode: string | null;
@@ -470,6 +484,10 @@ export interface JobStatus {
   follow_up: { of: string; issue: string; kind: string } | null;
   /** Set when this run is a re-run of another. */
   retry_of: string | null;
+  /** Why a lab run could not start (its app did not come up). */
+  error?: string | null;
+  /** Set when the research lab launched this run. */
+  lab?: LabRunMeta | null;
   has_log: boolean;
 }
 
@@ -746,4 +764,216 @@ export async function deleteIssueComment(
     await postJson("/api/issues/comment-delete", { run, id, entry }),
     "delete_failed"
   );
+}
+
+// -- Research lab (web UI) ------------------------------------------------------
+
+export type LabDeployMode = "compose" | "image" | "none";
+
+export interface LabDeployment {
+  slot?: string;
+  sha: string;
+  tree?: string;
+  state: "deploying" | "up" | "failed" | "stopping" | string;
+  error: string | null;
+  url: string | null;
+  notes?: string[];
+  started_at?: string;
+  containers?: { service: string; state: string; health: string | null; status: string; exit_code: number | null }[];
+}
+
+export interface LabWatchEntry {
+  at: string;
+  status: "launched" | "reviewed" | "idle" | "skipped" | string;
+  message: string;
+  base?: string;
+  head?: string;
+  runs: string[];
+  suspects?: { sha: string; subject: string }[];
+}
+
+export interface LabProject {
+  id: string;
+  name: string;
+  repo_url: string;
+  state: "cloning" | "ready" | "error";
+  error: string | null;
+  default_branch: string | null;
+  created: string;
+  deploy: {
+    mode: LabDeployMode;
+    compose_file: string | null;
+    entry_service: string | null;
+    port: number | null;
+    image: string | null;
+    env: Record<string, string>;
+    auto_teardown?: boolean;
+  };
+  deployments: Record<string, LabDeployment>;
+  watch: {
+    enabled: boolean;
+    interval_hours: number;
+    branch: string | null;
+    last_reviewed: string | null;
+    last_checked: string | null;
+    security_only: boolean;
+    per_scan_budget: number;
+    daily_budget: number;
+    deploy: boolean;
+    history: LabWatchEntry[];
+  };
+}
+
+export interface LabProjectSummary {
+  id: string;
+  name: string;
+  repo_url: string;
+  state: LabProject["state"];
+  error: string | null;
+  default_branch: string | null;
+  deploy_mode: LabDeployMode;
+  deployments: Record<string, Pick<LabDeployment, "state" | "sha" | "url" | "error">>;
+  watch: { enabled: boolean; branch: string | null; last_reviewed: string | null; last_checked: string | null };
+  runs: number;
+  active_runs: number;
+  created: string;
+}
+
+export interface LabRun {
+  run: string;
+  title: string | null;
+  kind: "one_day" | "zero_day" | "watch_diff" | "silent_fix" | string;
+  state: string | null;
+  active: boolean;
+  error: string | null;
+  started_at: string | null;
+  slots: Record<string, string> | null;
+  advisory_id: string | null;
+}
+
+export interface LabDisk {
+  free: number;
+  minimum: number;
+}
+
+export interface LabAdvisory {
+  source: "osv" | "commit";
+  id: string | null;
+  summary: string | null;
+  details: string | null;
+  aliases: string[];
+  cwes: string[];
+  severity: { type: string; score: string }[];
+  published?: string;
+  packages: { ecosystem: string | null; name: string | null; ranges: { type: string; introduced: string | null; fixed: string | null }[] }[];
+  references: { type: string; url: string }[];
+  fixes: { repo_url: string; sha: string }[];
+  projects: { id: string; name: string }[];
+}
+
+export interface LabComposeCandidate {
+  file: string;
+  services: { name: string; ports: number[]; image: string | null; build: boolean }[];
+}
+
+export interface LabRef {
+  name: string;
+  sha: string;
+  date: string;
+}
+
+export async function fetchLab(): Promise<{ projects: LabProjectSummary[]; disk: LabDisk }> {
+  return (await getJson("/api/lab")) as { projects: LabProjectSummary[]; disk: LabDisk };
+}
+
+export async function fetchLabProject(
+  id: string
+): Promise<{ project: LabProject; summary: LabProjectSummary; runs: LabRun[]; disk: LabDisk }> {
+  return (await getJson("/api/lab/project?id=" + encodeURIComponent(id))) as {
+    project: LabProject;
+    summary: LabProjectSummary;
+    runs: LabRun[];
+    disk: LabDisk;
+  };
+}
+
+export async function fetchLabRefs(
+  id: string
+): Promise<{ default_branch: string | null; tags: LabRef[]; branches: LabRef[] }> {
+  return (await getJson("/api/lab/refs?id=" + encodeURIComponent(id))) as {
+    default_branch: string | null;
+    tags: LabRef[];
+    branches: LabRef[];
+  };
+}
+
+export async function fetchLabCompose(
+  id: string,
+  ref?: string
+): Promise<{ sha: string; candidates: LabComposeCandidate[] }> {
+  const q = `?id=${encodeURIComponent(id)}${ref ? `&ref=${encodeURIComponent(ref)}` : ""}`;
+  return (await getJson("/api/lab/compose" + q)) as { sha: string; candidates: LabComposeCandidate[] };
+}
+
+export async function fetchLabDeployLog(
+  id: string,
+  slot: string,
+  app = false
+): Promise<{ log: string; app_log: string | null }> {
+  const q = `?id=${encodeURIComponent(id)}&slot=${encodeURIComponent(slot)}${app ? "&app=1" : ""}`;
+  return (await getJson("/api/lab/deploy-log" + q)) as { log: string; app_log: string | null };
+}
+
+export async function createLabProject(repoUrl: string, name?: string): Promise<ActionResult> {
+  return toResult(await postJson("/api/lab/projects/create", { repo_url: repoUrl, name }), "create_failed");
+}
+
+export async function updateLabProject(id: string, changes: Record<string, unknown>): Promise<ActionResult> {
+  return toResult(await postJson("/api/lab/projects/update", { id, ...changes }), "save_failed");
+}
+
+export async function labProjectAction(
+  action: "delete" | "reclone" | "fetch",
+  id: string
+): Promise<ActionResult> {
+  return toResult(await postJson(`/api/lab/projects/${action}`, { id }), `${action}_failed`);
+}
+
+export async function deployLab(id: string, slot: string, ref: string): Promise<ActionResult> {
+  return toResult(await postJson("/api/lab/deploy", { id, slot, ref }), "deploy_failed");
+}
+
+export async function teardownLab(id: string, slot: string): Promise<ActionResult> {
+  return toResult(await postJson("/api/lab/teardown", { id, slot }), "teardown_failed");
+}
+
+export async function resolveLabAdvisory(query: string): Promise<ActionResult> {
+  return toResult(await postJson("/api/lab/advisory", { query }), "lookup_failed");
+}
+
+export interface LabLaunchParams {
+  id: string;
+  kind: "one_day" | "zero_day";
+  fix?: string;
+  patched_ref?: string;
+  reproduce?: boolean;
+  advisory?: LabAdvisory | null;
+  ref?: string;
+  focus?: string;
+  instruction?: string;
+  scan_mode?: "quick" | "standard" | "deep";
+  max_budget_usd?: number | null;
+  skills?: string[];
+}
+
+export async function launchLab(params: LabLaunchParams): Promise<ActionResult> {
+  return toResult(await postJson("/api/lab/launch", params as unknown as Record<string, unknown>), "launch_failed");
+}
+
+export async function setLabWatch(id: string, enabled: boolean): Promise<ActionResult> {
+  return toResult(await postJson("/api/lab/watch", { id, enabled }), "watch_failed");
+}
+
+export async function checkLabWatch(id: string): Promise<ActionResult> {
+  return toResult(await postJson("/api/lab/watch/check", { id }), "check_failed");
 }

@@ -40,10 +40,12 @@ from strix.interface.viewer.transcript import (
     read_vulnerabilities,
     severity_counts,
 )
-from strix.interface.web import extensions, issues, settings_store, stops
+from strix.interface.web import extensions, issues, lab_routes, settings_store, stops
 from strix.interface.web.auth import SESSION_COOKIE, SESSION_TTL_SECONDS, WebAuth
 from strix.interface.web.control import ControlUnavailableError, call_control, read_control
 from strix.interface.web.jobs import JobManager, LaunchError, LaunchRequest, valid_run_name
+from strix.interface.web.lab import Lab
+from strix.interface.web.lab_watch import Watcher
 
 
 if TYPE_CHECKING:
@@ -73,6 +75,7 @@ class WebState:
         jobs: JobManager,
         secure_cookies: bool = False,
         trust_proxy: bool = False,
+        lab: Lab | None = None,
     ) -> None:
         self.data_dir = data_dir
         self.runs_dir = jobs.runs_dir
@@ -84,6 +87,9 @@ class WebState:
         # Custom skills edited in the UI are visible to this process (for the
         # catalogue) and inherited by every scan it launches.
         extensions.register_custom_skills_dir(data_dir)
+        # The open-source research lab; ``cli`` starts its commit watcher.
+        self.lab = lab or Lab(data_dir, jobs)
+        self.watcher = Watcher(self.lab)
 
     # -- run helpers -----------------------------------------------------------
 
@@ -155,6 +161,7 @@ class WebState:
                 )
             entry.update(
                 title=(activity["job"] or {}).get("title"),
+                lab=(activity["job"] or {}).get("lab"),
                 stop_reason=self.stop_reason(run_dir, activity),
                 finished=activity["finished"],
                 status=activity["status"],
@@ -355,6 +362,9 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                     HTTPStatus.OK,
                     {"log": state.jobs.read_log(name), "job": state.jobs.job_status(name)},
                 )
+            elif path == "/api/lab" or path.startswith("/api/lab/"):
+                status, payload = lab_routes.handle_get(state.lab, path, query)
+                self._send_json(status, payload)
             elif path in {"/api/run", "/api/vulnerabilities", "/api/report", "/api/transcript",
                           "/api/approvals", "/api/agents", "/api/report/download"}:  # fmt: skip
                 self._get_run_scoped(path, query)
@@ -495,6 +505,9 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 self._scan_action(path.rsplit("/", 1)[1], body)
             elif path in {"/api/agents/steer", "/api/agents/stop", "/api/approvals/decide"}:
                 self._control_action(path, body)
+            elif path.startswith("/api/lab/"):
+                status, payload = lab_routes.handle_post(state.lab, state.watcher, path, body)
+                self._send_json(status, payload)
             elif path in {"/api/issues/update", "/api/issues/hide", "/api/issues/follow-up",
                           "/api/issues/comment", "/api/issues/comment-delete"}:  # fmt: skip
                 self._issue_action(path.rsplit("/", 1)[1], body)
@@ -618,9 +631,7 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
             )
             return issues.find_issue(merged, issue_id)
 
-        def _follow_up(
-            self, run_dir: Path, issue_id: str, body: dict[str, Any]
-        ) -> dict[str, Any]:
+        def _follow_up(self, run_dir: Path, issue_id: str, body: dict[str, Any]) -> dict[str, Any]:
             """Hand more work on one finding to the scan that found it.
 
             A live scan is steered; a finished one is resumed with the task, so
@@ -632,9 +643,7 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
             if finding is None:
                 raise issues.IssueError("Unknown finding.")
             kind = str(body.get("kind") or "")
-            message = issues.follow_up_message(
-                kind, finding, str(body.get("instruction") or "")
-            )
+            message = issues.follow_up_message(kind, finding, str(body.get("instruction") or ""))
             root = self._root_agent(run_dir)
             if root is not None:
                 call_control(run_dir, "/steer", {"agent_id": root, "message": message})
@@ -653,9 +662,7 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
             a scan that is not running has no loop to read its mailbox.
             """
             if self.run_is_active(run_dir):
-                self._send_json(
-                    HTTPStatus.CONFLICT, {"ok": False, "error": "steering_unavailable"}
-                )
+                self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "steering_unavailable"})
                 return
             if agent_id != self._snapshot_root(run_dir):
                 self._send_json(

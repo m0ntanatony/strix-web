@@ -28,6 +28,9 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 # Strix checks for and pulls sandbox images with the docker CLI; it talks to the
 # host daemon through the mounted socket.
 COPY --from=docker:27-cli /usr/local/bin/docker /usr/local/bin/docker
+# The research lab deploys open-source projects with their compose files
+# (rendered and sanitized first; see strix/interface/web/lab_deploy.py).
+COPY --from=docker/compose-bin:v2 /docker-compose /usr/libexec/docker/cli-plugins/docker-compose
 
 WORKDIR /app
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PROJECT_ENVIRONMENT=/app/.venv

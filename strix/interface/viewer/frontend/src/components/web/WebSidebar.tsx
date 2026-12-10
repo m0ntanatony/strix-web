@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
-import { LogOut, Plus, Search, Settings } from "lucide-react";
-import type { PendingJob, RunListEntry, RunsPayload } from "@/data/serverSource";
+import { FlaskConical, LogOut, Plus, Search, Settings } from "lucide-react";
+import type { LabRunMeta, PendingJob, RunListEntry, RunsPayload } from "@/data/serverSource";
 import { runTitle } from "@/lib/target-utils";
 import { cn } from "@/lib/utils";
 
@@ -17,6 +17,18 @@ interface Item {
   when: string | null;
   state: "running" | "starting" | "failed" | "done" | "stopped";
   counts: { critical: number; high: number; medium: number; low: number } | null;
+  lab: string | null;
+}
+
+const LAB_KIND: Record<string, string> = {
+  one_day: "1-day",
+  zero_day: "0-day",
+  watch_diff: "commit review",
+  silent_fix: "silent fix",
+};
+
+function labLabel(lab: LabRunMeta | null | undefined): string | null {
+  return lab ? `lab ${LAB_KIND[lab.kind] ?? lab.kind}` : null;
 }
 
 function timeAgo(iso: string | null): string | null {
@@ -50,6 +62,7 @@ function fromRun(run: RunListEntry): Item {
     when: run.start_time,
     state,
     counts: run.severity_counts,
+    lab: labLabel(run.lab),
   };
 }
 
@@ -57,10 +70,20 @@ function fromPending(job: PendingJob): Item {
   return {
     name: job.name,
     title: job.title || runTitle(job.target, job.name),
-    subtitle: job.active ? "starting…" : `failed to start${job.exit_code != null ? ` (exit ${job.exit_code})` : ""}`,
+    subtitle:
+      job.state === "preparing"
+        ? "bringing the lab app up…"
+        : job.active
+          ? "starting…"
+          : job.state === "stopped"
+            ? "cancelled"
+            : job.error
+              ? `failed: ${job.error}`
+              : `failed to start${job.exit_code != null ? ` (exit ${job.exit_code})` : ""}`,
     when: job.started_at,
-    state: job.active ? "starting" : "failed",
+    state: job.active ? "starting" : job.state === "stopped" ? "stopped" : "failed",
     counts: null,
+    lab: labLabel(job.lab),
   };
 }
 
@@ -77,20 +100,24 @@ export default function WebSidebar({
   activeRun,
   newScanActive,
   settingsActive,
+  labActive,
   username,
   onSelectRun,
   onNewScan,
   onSettings,
+  onLab,
   onLogout,
 }: {
   runs: RunsPayload | null;
   activeRun: string | null;
   newScanActive: boolean;
   settingsActive: boolean;
+  labActive: boolean;
   username: string | null;
   onSelectRun: (name: string) => void;
   onNewScan: () => void;
   onSettings: () => void;
+  onLab: () => void;
   onLogout: () => void;
 }) {
   const [query, setQuery] = useState("");
@@ -155,6 +182,15 @@ export default function WebSidebar({
 
       <div className="border-t border-white/[0.08] p-2">
         <button
+          onClick={onLab}
+          className={cn(
+            "flex w-full items-center gap-2 rounded-md px-3 py-2 text-[13px] transition-colors",
+            labActive ? "bg-white/[0.1] text-white" : "text-[#999] hover:bg-white/[0.06] hover:text-white"
+          )}
+        >
+          <FlaskConical className="h-4 w-4" /> Research lab
+        </button>
+        <button
           onClick={onSettings}
           className={cn(
             "flex w-full items-center gap-2 rounded-md px-3 py-2 text-[13px] transition-colors",
@@ -201,6 +237,9 @@ function Row({ item, active, onClick }: { item: Item; active: boolean; onClick: 
           {ago && <span className="flex-shrink-0 text-[11px] text-[#555]">{ago}</span>}
         </span>
         <span className="mt-0.5 flex items-center gap-2">
+          {item.lab && (
+            <span className="flex-shrink-0 rounded bg-emerald-500/10 px-1 text-[10px] text-emerald-300">{item.lab}</span>
+          )}
           <span className="flex-1 truncate text-[11px] capitalize text-[#666]">{item.subtitle}</span>
           {sev && (
             <span className="flex flex-shrink-0 items-center gap-1.5 text-[10px] tabular-nums">

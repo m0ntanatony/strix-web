@@ -59,6 +59,7 @@ import LaunchScanView from "@/components/web/LaunchScanView";
 import SettingsView from "@/components/web/SettingsView";
 import { RunControls, ScanLogView } from "@/components/web/RunControls";
 import WebSidebar from "@/components/web/WebSidebar";
+import LabView from "@/components/lab/LabView";
 
 export type View =
   | "overview"
@@ -70,10 +71,11 @@ export type View =
   // Web UI (`strix web`) only:
   | "launch"
   | "settings"
+  | "lab"
   | "log";
 
 /** Views that do not render the active run's data. */
-const STANDALONE_VIEWS: ReadonlySet<View> = new Set(["history", "email", "feedback", "launch", "settings", "log"]);
+const STANDALONE_VIEWS: ReadonlySet<View> = new Set(["history", "email", "feedback", "launch", "settings", "lab", "log"]);
 
 const TRUST_BANNER =
   "Your findings stay on your machine. They're rendered here locally in your browser and never uploaded or stored by Strix.";
@@ -140,10 +142,13 @@ export default function App() {
   useEffect(() => {
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    // Consecutive failed polls: a run that has not written its data yet (a
+    // research-lab run waits minutes for its app) is polled less and less often.
+    let failures = 0;
     finishedRef.current = false;
 
     const schedule = () => {
-      timer = setTimeout(tick, POLL_MS);
+      timer = setTimeout(tick, Math.min(POLL_MS * 2 ** failures, 5000));
     };
 
     const tick = async () => {
@@ -170,10 +175,12 @@ export default function App() {
           vulnerabilities,
           reportMarkdown: prev?.reportMarkdown ?? null,
         }));
+        failures = 0;
         schedule();
       } catch (e) {
         if (cancelled) return;
         setError(e instanceof Error ? e.message : "Could not load run data.");
+        failures += 1;
         schedule();
       }
     };
@@ -191,6 +198,7 @@ export default function App() {
       } catch (e) {
         if (cancelled) return;
         setError(e instanceof Error ? e.message : "Could not load run data.");
+        failures += 1;
         schedule();
       }
     })();
@@ -368,9 +376,14 @@ export default function App() {
       {web ? (
         <WebSidebar
           runs={runs}
-          activeRun={view === "launch" || view === "settings" ? null : shownRunName}
+          activeRun={view === "launch" || view === "settings" || view === "lab" ? null : shownRunName}
           newScanActive={view === "launch"}
           settingsActive={view === "settings"}
+          labActive={view === "lab"}
+          onLab={() => {
+            setSelectedId(null);
+            userSetView("lab");
+          }}
           username={username}
           onSelectRun={openRunFromList}
           onNewScan={() => {
@@ -489,6 +502,8 @@ export default function App() {
             <LaunchScanView onLaunched={onLaunched} />
           ) : view === "settings" && web ? (
             <SettingsView />
+          ) : view === "lab" && web ? (
+            <LabView onOpenRun={openRunFromList} onLaunched={onLaunched} />
           ) : view === "log" && web && !run ? (
             shownRunName ? (
               <div className="space-y-5">

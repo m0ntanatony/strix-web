@@ -20,9 +20,42 @@ import {
   stopScan,
   type DownloadFormat,
   type JobStatus,
+  type LabRunMeta,
   type RunWebInfo,
 } from "@/data/serverSource";
 import { cn } from "@/lib/utils";
+
+const LAB_KIND: Record<string, string> = {
+  one_day: "1-day hunt",
+  zero_day: "0-day hunt",
+  watch_diff: "commit review",
+  silent_fix: "silent-fix hunt",
+};
+
+/** Which project and versions a research-lab run is testing, and where they run. */
+function LabStrip({ lab, preparing }: { lab: LabRunMeta; preparing: boolean }) {
+  return (
+    <div className="rounded-lg border border-emerald-500/20 bg-emerald-500/[0.04] px-3 py-2 text-[12px]">
+      <div className="flex flex-wrap items-center gap-2 text-[#ccc]">
+        <span className="font-medium text-emerald-300">Lab · {LAB_KIND[lab.kind] ?? lab.kind}</span>
+        <span>{lab.project_name}</span>
+        {preparing && (
+          <span className="inline-flex items-center gap-1 text-amber-300">
+            <Loader2 className="h-3 w-3 animate-spin" /> bringing the app up
+          </span>
+        )}
+      </div>
+      <div className="mt-1 flex flex-wrap gap-x-4 gap-y-0.5 font-mono text-[11px] text-[#888]">
+        {Object.entries(lab.slots).map(([slot, sha]) => (
+          <span key={slot}>
+            {slot} {sha.slice(0, 10)}
+            {lab.urls[slot] ? <span className="text-sky-300"> {lab.urls[slot]}</span> : " (source)"}
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+}
 
 const button =
   "inline-flex items-center gap-1.5 rounded-lg border border-[#333] px-3 py-1.5 text-xs font-medium text-[#ddd] transition-colors hover:border-[#555] hover:bg-white/[0.05] disabled:opacity-40";
@@ -76,8 +109,10 @@ export function RunControls({
     return result.ok;
   };
 
+  const lab = info?.job?.lab;
   return (
     <div className="space-y-2">
+      {lab && <LabStrip lab={lab} preparing={info?.job?.state === "preparing"} />}
       <div className="flex flex-wrap items-center gap-2">
         {active && (
           <button

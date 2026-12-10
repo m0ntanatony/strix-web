@@ -1,0 +1,239 @@
+"""Watch tracked projects for new commits and review them as they land.
+
+On each due check the watcher fetches the project, takes the commits since the
+last reviewed one and
+
+- launches a diff-scoped review of the batch (unless the project is set to
+  "security fixes only"), and
+- launches a 1-day hunt for every commit that looks like a security fix,
+  because a fix that ships before its advisory is a 1-day for everyone still on
+  the previous release, and an incomplete fix is a 0-day.
+
+Turning watching on marks the current head as reviewed: the watcher never
+back-scans history. Guardrails: one running watch scan per project at a time,
+a daily spend cap per project, and the lab's free-disk minimum.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import threading
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from strix.core.paths import run_record_path
+from strix.interface.web.lab_projects import LabError, disk_free, min_free_bytes, now_iso
+
+
+if TYPE_CHECKING:
+    from strix.interface.web.lab import Lab
+
+
+logger = logging.getLogger(__name__)
+
+TICK_SECONDS = 300
+_SECURITY_WORDS = re.compile(
+    r"\b(security|vuln\w*|cve-\d{4}-\d+|ghsa-[\w-]+|xss|csrf|ssrf|xxe|rce|sqli|sql injection|"
+    r"inject\w*|traversal|path (?:check|validation)|sanitiz\w*|escap\w*|bypass\w*|unauthori[sz]ed|"
+    r"auth(?:entication|orization|z)? (?:check|bypass|fix)|privilege|overflow|out[- ]of[- ]bounds|"
+    r"use[- ]after[- ]free|redos|denial of service|dos\b|deserializ\w*|prototype pollution|"
+    r"open redirect|symlink|toctou|race condition|leak\w*|disclos\w*|harden\w*|cwe-\d+|"
+    r"timing attack|constant[- ]time|csp|zip ?slip|smuggl\w*)\b",
+    re.IGNORECASE,
+)
+_NOT_CODE = re.compile(
+    r"(^|/)(docs?|documentation|changelog|\.github|examples?)/|"
+    r"\.(md|rst|txt|adoc|png|jpe?g|gif|svg|ico|lock)$|(^|/)(CHANGELOG|README|LICENSE|AUTHORS)",
+    re.IGNORECASE,
+)
+_TEST_PATH = re.compile(r"(^|/)(tests?|spec|__tests__|testdata|fixtures)/|[._-](test|spec)\.", re.I)
+
+
+def touches_code(files: list[str]) -> bool:
+    return any(not _NOT_CODE.search(f) and not _TEST_PATH.search(f) for f in files)
+
+
+def looks_like_security_fix(commit: dict[str, Any]) -> bool:
+    """Commit message speaks of a security fix and the commit changes real code."""
+    text = f"{commit.get('subject', '')}\n{commit.get('body', '')}"
+    return bool(_SECURITY_WORDS.search(text)) and touches_code(commit.get("files") or [])
+
+
+class Watcher:
+    def __init__(self, lab: Lab) -> None:
+        self.lab = lab
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+
+    def start(self) -> None:
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._loop, name="lab-watch", daemon=True)
+            self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _loop(self) -> None:
+        while not self._stop.wait(TICK_SECONDS):
+            try:
+                self.tick()
+            except Exception:
+                logger.exception("lab watch tick failed")
+
+    def tick(self, now: datetime | None = None) -> None:
+        now = now or datetime.now(UTC)
+        for project in self.lab.projects.all():
+            watch = project.get("watch") or {}
+            if not watch.get("enabled") or project.get("state") != "ready":
+                continue
+            last = _parse_time(watch.get("last_checked"))
+            interval = timedelta(hours=float(watch.get("interval_hours") or 6))
+            if last is not None and now - last < interval:
+                continue
+            try:
+                self.check(project["id"])
+            except LabError as exc:
+                logger.info("lab watch of %s: %s", project["id"], exc)
+
+    def enable(self, project_id: str, enabled: bool) -> dict[str, Any]:
+        """Turn watching on (marking the current head as reviewed) or off."""
+        if not enabled:
+            return self.lab.projects.set_config(project_id, {"watch": {"enabled": False}})
+        project = self.lab.projects.require(project_id)
+        branch = (project.get("watch") or {}).get("branch") or project.get("default_branch")
+        if not branch:
+            raise LabError("Pick the branch to watch.")
+        self.lab.projects.fetch(project_id)
+        head = self.lab.projects.resolve(project_id, branch)
+
+        def mutate(p: dict[str, Any]) -> None:
+            watch = p.setdefault("watch", {})
+            watch.update(enabled=True, branch=branch, last_checked=now_iso())
+            if not watch.get("last_reviewed"):
+                watch["last_reviewed"] = head
+
+        return self.lab.projects.update(project_id, mutate)
+
+    def check(self, project_id: str) -> dict[str, Any]:
+        """Look for new commits now and launch what they call for."""
+        with self._lock:
+            project = self.lab.projects.require(project_id)
+            watch = project.get("watch") or {}
+            branch = watch.get("branch") or project.get("default_branch")
+            if not branch:
+                raise LabError("Pick the branch to watch.")
+            self.lab.projects.update(
+                project_id, lambda p: p.setdefault("watch", {}).update(last_checked=now_iso())
+            )
+            busy = [n for n in self._watch_runs(project_id) if self.lab.jobs.is_active(n)]
+            if busy:
+                return self._log(
+                    project_id, "skipped", f"a watch scan is still running ({busy[0]})"
+                )
+            if disk_free(self.lab.data_dir) < min_free_bytes():
+                return self._log(project_id, "skipped", "not enough free disk")
+            spent = self.spent_today(project_id)
+            if spent >= float(watch.get("daily_budget") or 0):
+                return self._log(project_id, "skipped", f"daily budget used (${spent:.2f})")
+
+            self.lab.projects.fetch(project_id)
+            head = self.lab.projects.resolve(project_id, branch)
+            base = watch.get("last_reviewed") or head
+            if base == head:
+                return self._log(project_id, "idle", "no new commits", base=base, head=head)
+            commits = self.lab.projects.commits_since(project_id, base, head)
+            code_commits = [c for c in commits if touches_code(c.get("files") or [])]
+            suspects = [c for c in code_commits if looks_like_security_fix(c)]
+            body = {"max_budget_usd": watch.get("per_scan_budget") or 5.0}
+            runs: list[str] = []
+            notes: list[str] = []
+            # Budget for this check: what is left today, spent one scan at a time.
+            remaining = float(watch.get("daily_budget") or 0) - spent
+            plan: list[tuple[str, Any]] = []
+            if code_commits and not watch.get("security_only"):
+                plan.append(("diff", None))
+            plan.extend(("silent_fix", c) for c in suspects[:3])
+            for kind, commit in plan:
+                if remaining < float(body["max_budget_usd"]):
+                    notes.append("daily budget reached; the rest waits for tomorrow")
+                    break
+                try:
+                    if kind == "diff":
+                        runs.append(
+                            self.lab.launch_watch_diff(project_id, base, head, commits, body)
+                        )
+                    else:
+                        runs.append(self.lab.launch_silent_fix(project_id, commit, body))
+                    remaining -= float(body["max_budget_usd"])
+                except LabError as exc:
+                    notes.append(f"{kind}: {exc}")
+            if len(suspects) > 3:
+                notes.append(f"{len(suspects) - 3} more possible security fixes not launched")
+            summary = (
+                f"{len(commits)} new commit(s), {len(code_commits)} touching code, "
+                f"{len(suspects)} possible security fix(es)"
+            )
+            if notes:
+                summary += "; " + "; ".join(notes)
+            entry = {
+                "at": now_iso(),
+                "status": "launched" if runs else "reviewed",
+                "message": summary,
+                "base": base,
+                "head": head,
+                "runs": runs,
+                "suspects": [{"sha": c["sha"], "subject": c["subject"][:160]} for c in suspects],
+            }
+            # Without a launch (no code, or every launch refused) the range is
+            # still marked reviewed unless the budget stopped it.
+            budget_blocked = any("budget" in n for n in notes) and not runs
+            changes: dict[str, Any] = {} if budget_blocked else {"last_reviewed": head}
+            self.lab.projects.record_watch(project_id, entry, **changes)
+            return entry
+
+    def _log(self, project_id: str, status: str, message: str, **extra: Any) -> dict[str, Any]:
+        entry = {"at": now_iso(), "status": status, "message": message, "runs": [], **extra}
+        self.lab.projects.record_watch(project_id, entry)
+        return entry
+
+    def _watch_runs(self, project_id: str) -> list[str]:
+        runs: list[str] = []
+        project = self.lab.projects.get(project_id) or {}
+        for entry in (project.get("watch") or {}).get("history") or []:
+            runs.extend(entry.get("runs") or [])
+        return runs
+
+    def spent_today(self, project_id: str) -> float:
+        """What this project's watch scans cost since midnight UTC."""
+        today = datetime.now(UTC).date().isoformat()
+        total = 0.0
+        project = self.lab.projects.get(project_id) or {}
+        for entry in (project.get("watch") or {}).get("history") or []:
+            if not str(entry.get("at", "")).startswith(today):
+                continue
+            for run in entry.get("runs") or []:
+                total += _run_cost(self.lab.jobs.runs_dir / run)
+        return total
+
+
+def _run_cost(run_dir: Path) -> float:
+    try:
+        record = json.loads(run_record_path(run_dir).read_text(encoding="utf-8"))
+        return float((record.get("llm_usage") or {}).get("cost") or 0.0)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 0.0
+
+
+def _parse_time(value: Any) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+__all__ = ["Watcher", "looks_like_security_fix", "touches_code"]

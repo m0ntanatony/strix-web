@@ -28,10 +28,14 @@ import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from strix.core.paths import RUNS_DIR_NAME, run_record_path
 from strix.interface.web.control import CONTROL_ENV
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 logger = logging.getLogger(__name__)
@@ -78,6 +82,10 @@ class LaunchRequest:
     title: str | None = None
     # Restrict the run to these MCP connections (``--mcp-server``); empty = all.
     mcp_servers: list[str] = field(default_factory=list)
+    # Set by the research lab, never read from a request body: the Docker
+    # network the sandbox joins to reach the deployed app, and what the run is.
+    sandbox_network: str | None = None
+    lab: dict[str, Any] | None = None
 
     @classmethod
     def from_payload(cls, body: dict[str, Any]) -> LaunchRequest:  # noqa: PLR0912, PLR0915
@@ -192,7 +200,15 @@ class LaunchRequest:
             "skills": self.skills,
             "title": self.title,
             "mcp_servers": self.mcp_servers,
+            "sandbox_network": self.sandbox_network,
+            "lab": self.lab,
         }
+
+    def env(self) -> dict[str, str]:
+        """Environment the scan process needs on top of the server's."""
+        if self.sandbox_network:
+            return {"STRIX_DOCKER_SANDBOX_NETWORK": self.sandbox_network}
+        return {}
 
 
 class JobManager:
@@ -206,6 +222,11 @@ class JobManager:
         self.strix_command = strix_command or _default_strix_command()
         self._procs: dict[str, subprocess.Popen[bytes]] = {}
         self._lock = threading.Lock()
+        # Set by the research lab. ``preparer(name, lab, start)`` brings the
+        # run's deployments up and then calls ``start`` (or fails the job);
+        # ``exit_hooks`` see every scan process that ends.
+        self.preparer: Callable[[str, dict[str, Any], Callable[[], None]], None] | None = None
+        self.exit_hooks: list[Callable[[str], None]] = []
         self._mark_orphans()
 
     # -- bookkeeping ---------------------------------------------------------
@@ -242,6 +263,12 @@ class JobManager:
         for path in self.jobs_dir.glob("*.json"):
             name = path.stem
             job = self.read_job(name)
+            if job and job.get("state") == "preparing":
+                # The thread that was bringing its lab deployment up is gone.
+                job.update(state="failed", error="Interrupted by a server restart.",
+                           ended_at=_now_iso())  # fmt: skip
+                self._write_job(name, job)
+                continue
             if not job or job.get("state") not in {"starting", "running", "stopping"}:
                 continue
             pid = job.get("pid")
@@ -253,11 +280,13 @@ class JobManager:
     # -- queries -------------------------------------------------------------
 
     def is_active(self, name: str) -> bool:
+        job = self.read_job(name)
+        if job and job.get("state") == "preparing":
+            return True
         with self._lock:
             proc = self._procs.get(name)
         if proc is not None:
             return proc.poll() is None
-        job = self.read_job(name)
         pid = job.get("pid") if job else None
         return bool(
             job and job.get("state") in {"starting", "running", "stopping"}
@@ -278,6 +307,8 @@ class JobManager:
             "title": self.title_of(name, job),
             "follow_up": job.get("follow_up"),
             "retry_of": job.get("retry_of"),
+            "error": job.get("error"),
+            "lab": (job.get("request") or {}).get("lab"),
             "has_log": self.log_path(name).is_file(),
         }
 
@@ -314,6 +345,8 @@ class JobManager:
                     "active": self.is_active(name),
                     "exit_code": job.get("exit_code"),
                     "started_at": job.get("started_at"),
+                    "error": job.get("error"),
+                    "lab": request.get("lab"),
                 }
             )
         return out
@@ -352,20 +385,46 @@ class JobManager:
 
     def launch(self, request: LaunchRequest, **links: Any) -> str:
         """Start a scan. ``links`` (``retry_of``, ``follow_up``) are recorded as-is."""
+        name = self.reserve(request, **links)
+        if request.lab and self.preparer is not None:
+            self.preparer(name, request.lab, lambda: self.start(name, request))
+        else:
+            self.start(name, request)
+        return name
+
+    def reserve(self, request: LaunchRequest, **links: Any) -> str:
+        """Record a scan that starts later (a lab app is still coming up)."""
         name = self._unique_name(request)
         self._update_job(
             name,
             run_name=name,
             kind="scan",
-            state="starting",
+            state="preparing",
             request=request.public(),
             started_at=_now_iso(),
             ended_at=None,
             exit_code=None,
+            error=None,
             **links,
         )
-        self._spawn(name, request.argv(), run_name_env=name)
         return name
+
+    def start(self, name: str, request: LaunchRequest) -> None:
+        self._update_job(name, state="starting")
+        self._spawn(name, request.argv(), run_name_env=name, extra_env=request.env())
+
+    def note(self, name: str, message: str) -> None:
+        """A line in the scan's log, for what happens before strix runs."""
+        with self.log_path(name).open("a", encoding="utf-8") as log:
+            log.write(f"[{_now_iso()}] {message}\n")
+
+    def fail(self, name: str, message: str) -> None:
+        """A reserved scan that could not start; the reason shows in its log."""
+        self.note(name, f"Not started: {message}")
+        self._update_job(name, state="failed", error=message, ended_at=_now_iso())
+
+    def mark_preparing(self, name: str) -> None:
+        self._update_job(name, state="preparing", error=None, ended_at=None)
 
     def original_request(self, name: str) -> dict[str, Any] | None:
         """The launch parameters of a web-started run, or None for CLI runs."""
@@ -385,8 +444,16 @@ class JobManager:
         previous = self.original_request(name)
         if previous is None:
             raise LaunchError("Only scans started from the web UI can be retried.")
-        request = LaunchRequest.from_payload({**previous, "run_name": None})
+        request = self.request_from_record(previous)
         return self.launch(request, retry_of=name)
+
+    @staticmethod
+    def request_from_record(previous: dict[str, Any]) -> LaunchRequest:
+        """Rebuild a stored request, keeping the fields only the server sets."""
+        request = LaunchRequest.from_payload({**previous, "run_name": None})
+        request.sandbox_network = previous.get("sandbox_network") or None
+        request.lab = previous.get("lab") or None
+        return request
 
     def rename(self, name: str, title: str) -> None:
         """Set a run's display title. Also works for runs started from the CLI."""
@@ -412,18 +479,38 @@ class JobManager:
         argv = ["-n", f"--resume={name}"]
         if instruction:
             argv.append(f"--instruction={instruction}")
+        previous = (self.read_job(name) or {}).get("request") or {}
         if max_budget_usd is None:
-            previous = (self.read_job(name) or {}).get("request") or {}
             max_budget_usd = previous.get("max_budget_usd")
         if max_budget_usd is not None:
             argv.append(f"--max-budget={float(max_budget_usd)!r}")
         self._update_job(
             name, run_name=name, state="starting", started_at=_now_iso(), ended_at=None,
-            exit_code=None, resumed=True,
+            exit_code=None, resumed=True, error=None,
         )  # fmt: skip
-        self._spawn(name, argv, run_name_env=None)
+        network = previous.get("sandbox_network")
+        extra = {"STRIX_DOCKER_SANDBOX_NETWORK": network} if network else None
 
-    def _spawn(self, name: str, argv: list[str], *, run_name_env: str | None) -> None:
+        def go() -> None:
+            self._update_job(name, state="starting")
+            self._spawn(name, argv, run_name_env=None, extra_env=extra)
+
+        lab = previous.get("lab")
+        if lab and self.preparer is not None:
+            # Its lab app may have been torn down when it last finished.
+            self._update_job(name, state="preparing")
+            self.preparer(name, lab, go)
+        else:
+            go()
+
+    def _spawn(
+        self,
+        name: str,
+        argv: list[str],
+        *,
+        run_name_env: str | None,
+        extra_env: dict[str, str] | None = None,
+    ) -> None:
         env = dict(os.environ)
         env.update(
             {
@@ -436,6 +523,8 @@ class JobManager:
             }
         )
         env.pop("STRIX_RUN_NAME", None)
+        env.pop("STRIX_DOCKER_SANDBOX_NETWORK", None)
+        env.update(extra_env or {})
         if run_name_env:
             env["STRIX_RUN_NAME"] = run_name_env
         # Never leak the web password into scan processes (and their sandbox).
@@ -474,10 +563,23 @@ class JobManager:
             if self._procs.get(name) is proc:
                 self._procs.pop(name, None)
         logger.info("scan %s exited with %s", name, code)
+        for hook in list(self.exit_hooks):
+            try:
+                hook(name)
+            except Exception:
+                logger.exception("exit hook failed for %s", name)
+
+    def still_preparing(self, name: str) -> bool:
+        return (self.read_job(name) or {}).get("state") == "preparing"
 
     def stop(self, name: str) -> bool:
         """SIGINT the scan's process group (graceful), escalating to SIGKILL."""
         job = self.read_job(name)
+        if job and job.get("state") == "preparing":
+            # Not started yet: the lab thread sees this and never starts it.
+            self.note(name, "Cancelled before it started.")
+            self._update_job(name, state="stopped", ended_at=_now_iso())
+            return True
         pid = job.get("pid") if job else None
         if not isinstance(pid, int) or not self.is_active(name):
             return False
