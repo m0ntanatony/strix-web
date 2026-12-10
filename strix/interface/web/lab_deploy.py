@@ -170,6 +170,15 @@ def sanitize_compose(  # noqa: PLR0915
         for item in spec.get("secrets") or []:
             if isinstance(item, dict) and str(item.get("source", "")).startswith("/"):
                 reasons.append(f"{where} reads a secret from the host")
+        if spec.get("build"):
+            # Build this version from the checkout. A published image name
+            # (often with ``pull_policy: always``) would run upstream's latest
+            # release in every slot and share one tag between slots; without
+            # it compose names the image per slot and ``down --rmi local``
+            # removes it again.
+            if spec.pop("image", None):
+                notes.append(f"'{name}': built from this version's source, not the published image")
+            spec.pop("pull_policy", None)
         for key in _STRIPPED_KEYS:
             if key in spec:
                 spec.pop(key)
@@ -336,6 +345,10 @@ def run_command(
         return 124, "timed out"
     except FileNotFoundError:
         return 127, "docker is not installed"
+    # On success only stdout is the answer: compose prints warnings (such as an
+    # obsolete ``version:`` key) on stderr, which must not corrupt its JSON.
+    if result.returncode == 0:
+        return 0, result.stdout or ""
     return result.returncode, (result.stdout or "") + (result.stderr or "")
 
 
@@ -475,9 +488,12 @@ class Deployer:
                     f"docker compose could not read {compose_file}: {output.strip()[-400:]}"
                 )
             try:
-                doc = json.loads(output[output.index("{") :])
+                # raw_decode tolerates anything printed after the document.
+                doc, _ = json.JSONDecoder().raw_decode(output, output.index("{"))
             except (ValueError, json.JSONDecodeError) as exc:
-                raise LabError("docker compose config returned unreadable output.") from exc
+                raise LabError(
+                    f"docker compose config returned unreadable output: {output.strip()[:300]}"
+                ) from exc
             entry = str(deploy.get("entry_service") or "") or None
         return sanitize_compose(
             doc,

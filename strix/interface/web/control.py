@@ -15,6 +15,7 @@ the scan.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
 import json
 import logging
@@ -36,6 +37,11 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+
+class ScanEndingError(RuntimeError):
+    """The scan's event loop is closing; the request cannot be served."""
+
 
 CONTROL_ENV = "STRIX_WEB_CONTROL"
 CONTROL_FILENAME = "web_control.json"
@@ -73,8 +79,13 @@ class ScanControlServer:
 
     def _run(self, coro: Any, timeout: float = 10.0) -> Any:
         if self.loop.is_closed():
-            raise RuntimeError("scan loop is closed")
-        return asyncio.run_coroutine_threadsafe(coro, self.loop).result(timeout=timeout)
+            coro.close()
+            raise ScanEndingError("scan loop is closed")
+        try:
+            return asyncio.run_coroutine_threadsafe(coro, self.loop).result(timeout=timeout)
+        except concurrent.futures.CancelledError as exc:
+            # The scan is shutting down and cancelled its pending tasks.
+            raise ScanEndingError("scan is ending") from exc
 
     def agents(self) -> list[dict[str, Any]]:
         """Every agent with the status the control channel sees, for steering."""
@@ -199,6 +210,8 @@ def _make_handler(server: ScanControlServer) -> type[BaseHTTPRequestHandler]:
                     self._send(HTTPStatus.OK, {"ok": True, "pid": os.getpid()})
                 else:
                     self._send(HTTPStatus.NOT_FOUND, {"error": "unknown endpoint"})
+            except ScanEndingError:
+                self._send(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "scan_ending"})
             except Exception:
                 logger.exception("control GET %s failed", self.path)
                 self._send(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "internal error"})
@@ -235,6 +248,8 @@ def _make_handler(server: ScanControlServer) -> type[BaseHTTPRequestHandler]:
                         self._send(HTTPStatus.OK, {"ok": server.stop_agent(agent_id)})
                 else:
                     self._send(HTTPStatus.NOT_FOUND, {"error": "unknown endpoint"})
+            except ScanEndingError:
+                self._send(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "scan_ending"})
             except Exception:
                 logger.exception("control POST %s failed", self.path)
                 self._send(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "internal error"})
@@ -310,6 +325,7 @@ __all__ = [
     "CONTROL_ENV",
     "ControlUnavailableError",
     "ScanControlServer",
+    "ScanEndingError",
     "call_control",
     "control_file",
     "control_requested",

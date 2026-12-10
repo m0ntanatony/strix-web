@@ -578,6 +578,12 @@ class AgentCoordinator:
             runtime.wake.set()
             stream = runtime.stream
             interrupt_on_message = runtime.interrupt_on_message
+        # A human steering a headless scan (``steerable``) interrupts the turn so
+        # the message lands now. Messages between agents never do here: an
+        # autonomous agent's loop ends with an interrupted turn, so a sub-agent
+        # reporting back would end its parent, and with the root, the scan.
+        if interrupt_on_message is False and self.steerable and from_user:
+            interrupt_on_message = True
         if stream is not None and interrupt and interrupt_on_message:
             pending_approval = self.action_approvals is not None and any(
                 item["agent_id"] == target_agent_id for item in self.action_approvals.pending()

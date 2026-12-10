@@ -254,7 +254,7 @@ function SetupTab({ project, refs, reload }: { project: LabProject; refs: Refs |
       const first = data.candidates[0];
       if (first && !composeFile) {
         setComposeFile(first.file);
-        const svc = first.services.find((s) => s.ports.length > 0) ?? first.services[0];
+        const svc = pickEntry(first);
         if (svc) {
           setEntry(svc.name);
           if (svc.ports[0]) setPort(String(svc.ports[0]));
@@ -271,6 +271,8 @@ function SetupTab({ project, refs, reload }: { project: LabProject; refs: Refs |
   }, [mode]);
 
   const services = candidates?.find((c) => c.file === composeFile)?.services ?? [];
+  const onlyInfra = services.length > 0 && services.every((s) => s.infra);
+  const entryIsInfra = services.find((s) => s.name === entry)?.infra ?? false;
 
   const save = async () => {
     setSaving(true);
@@ -367,11 +369,22 @@ function SetupTab({ project, refs, reload }: { project: LabProject; refs: Refs |
             <Field label="Port inside the container">
               <input value={port} onChange={(e) => setPort(e.target.value)} className={inputClass} placeholder="80" />
             </Field>
+            {(onlyInfra || entryIsInfra) && (
+              <p className="text-[12px] text-amber-300 sm:col-span-3">
+                {onlyInfra
+                  ? "This compose file only runs supporting services (databases, caches): the application itself is not in it. Pick another compose file, a Docker image, or Source only and let the agents run the app in their sandbox."
+                  : "The entry service looks like a database or cache. The agents attack the entry service, so pick the application."}
+              </p>
+            )}
           </div>
         )}
 
         {mode === "image" && (
           <div className="grid gap-3 sm:grid-cols-3">
+            <p className="text-[12px] text-[#777] sm:col-span-3">
+              The same image runs for every version. For a 1-day that compares the vulnerable and patched versions, use
+              a compose file that builds from the source, or Source only.
+            </p>
             <Field label="Image" className="sm:col-span-2">
               <input
                 value={image}
@@ -1014,6 +1027,18 @@ function RunsTab({ runs, onOpenRun }: { runs: LabRun[]; onOpenRun: (run: string)
 }
 
 // -- shared bits ---------------------------------------------------------------------
+
+/** The application service: built from the repo, else exposed, never a database. */
+function pickEntry(candidate: LabComposeCandidate) {
+  const apps = candidate.services.filter((s) => !s.infra);
+  return (
+    apps.find((s) => s.build && s.ports.length > 0) ??
+    apps.find((s) => s.ports.length > 0) ??
+    apps.find((s) => s.build) ??
+    apps[0] ??
+    candidate.services[0]
+  );
+}
 
 function sameRepo(a: string, b: string): boolean {
   const key = (u: string) => u.trim().replace(/\/+$/, "").replace(/\.git$/, "").replace(/^https:\/\//, "").toLowerCase();

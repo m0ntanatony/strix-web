@@ -16,7 +16,12 @@ from strix.interface.web import lab_advisory
 from strix.interface.web.auth import WebAuth
 from strix.interface.web.jobs import JobManager
 from strix.interface.web.lab import Lab
-from strix.interface.web.lab_deploy import DeployRefusedError, image_compose, sanitize_compose
+from strix.interface.web.lab_deploy import (
+    DeployRefusedError,
+    image_compose,
+    run_command,
+    sanitize_compose,
+)
 from strix.interface.web.lab_projects import LabError, check_ref, normalize_repo_url
 from strix.interface.web.lab_watch import looks_like_security_fix
 from strix.interface.web.server import WebState, serve_in_thread
@@ -291,7 +296,10 @@ def upstream(tmp_path: Path) -> Path:
 def lab_web(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[tuple[Client, WebState, FakeDocker]]:
-    monkeypatch.delenv("STRIX_SKILLS_DIR", raising=False)
+    # WebState exports its custom skills dir. Setting it first makes monkeypatch
+    # restore the variable (to unset) afterwards; delenv alone records nothing.
+    monkeypatch.setenv("STRIX_SKILLS_DIR", "")
+    monkeypatch.delenv("STRIX_SKILLS_DIR")
     monkeypatch.setenv("STRIX_MCP_CONFIG", str(tmp_path / "mcp-servers.json"))
     monkeypatch.setenv("STRIX_LAB_MIN_FREE_GB", "0")
     monkeypatch.setenv("FAKE_SCAN_SECONDS", "60")
@@ -516,3 +524,48 @@ def test_lab_routes_need_a_login(lab_web: tuple[Client, WebState, FakeDocker]) -
     assert status == 401
     status, _ = anonymous.post("/api/lab/projects/create", {"repo_url": "https://github.com/a/b"})
     assert status == 401
+
+
+def test_compose_warnings_on_stderr_do_not_break_rendering() -> None:
+    # Compose prints e.g. "the attribute `version` is obsolete" on stderr.
+    code, output = run_command(
+        ["sh", "-c", 'echo \'{"services": {}}\'; echo "level=warning msg=obsolete" >&2'], 10
+    )
+    assert code == 0 and json.loads(output) == {"services": {}}
+    code, output = run_command(["sh", "-c", "echo boom >&2; exit 3"], 10)
+    assert code == 3 and "boom" in output
+
+
+def test_a_service_with_a_build_is_built_from_the_checkout(tmp_path: Path) -> None:
+    doc = {
+        "services": {
+            "web": {
+                "build": {"context": str(tmp_path)},
+                "image": "ghcr.io/acme/app:latest",
+                "pull_policy": "always",
+            },
+            "db": {"image": "mariadb:10"},
+        }
+    }
+    clean, notes = sanitize_compose(
+        doc, tree=tmp_path, project_id="demo-ab12", slot="vulnerable", entry_service="web",
+        network="strixlab-demo-ab12",
+    )  # fmt: skip
+    web = clean["services"]["web"]
+    assert "image" not in web and "pull_policy" not in web
+    assert clean["services"]["db"]["image"] == "mariadb:10"
+    assert any("built from this version" in n for n in notes)
+
+
+def test_compose_detection_marks_supporting_services(
+    lab_web: tuple[Client, WebState, FakeDocker], upstream: Path
+) -> None:
+    client, _, _ = lab_web
+    infra_only = {"services": {"postgres": {"image": "postgres", "ports": ["5432:5432"]},
+                               "mysql": {"image": "mysql:8", "ports": ["3306:3306"]}}}  # fmt: skip
+    _commit(upstream, {"docker-compose.dev.yml": yaml.safe_dump(infra_only)}, "dev dbs")
+    project_id = _add_project(client, upstream)
+    _, found = client.get(f"/api/lab/compose?id={project_id}")
+    files = {c["file"]: {s["name"]: s["infra"] for s in c["services"]} for c in found["candidates"]}
+    assert files["docker-compose.dev.yml"] == {"postgres": True, "mysql": True}
+    assert files["docker-compose.yml"] == {"web": False, "db": True}

@@ -578,9 +578,29 @@ def _compose_services(content: str) -> list[dict[str, Any]] | None:
                 "ports": ports,
                 "image": spec.get("image") if isinstance(spec.get("image"), str) else None,
                 "build": bool(spec.get("build")),
+                "infra": _is_infra(str(name), spec),
             }
         )
     return out
+
+
+# Databases, caches, queues, mail catchers and proxies: rarely what the agents
+# should attack, so the form does not pick them as the entry service.
+_INFRA = re.compile(
+    r"^(postgres(ql)?|postgis|mysql|mariadb|mongo(db)?|redis|valkey|memcached|elasticsearch|"
+    r"opensearch|rabbitmq|kafka|zookeeper|nats|minio|mailhog|mailpit|maildev|smtp|clickhouse|"
+    r"cassandra|couchdb|influxdb|etcd|consul|vault|adminer|pgadmin\d*|phpmyadmin|traefik|"
+    r"caddy|haproxy|localstack|meilisearch|typesense|qdrant|chroma|db|database|cache|queue)$"
+)
+
+
+def _is_infra(name: str, spec: dict[str, Any]) -> bool:
+    if spec.get("build"):
+        return False
+    raw = spec.get("image")
+    image = raw if isinstance(raw, str) else ""
+    base = image.rsplit("/", 1)[-1].split(":", 1)[0].split("@", 1)[0].lower()
+    return bool(_INFRA.match(base) or _INFRA.match(name.lower()))
 
 
 def _container_port(item: Any) -> int | None:

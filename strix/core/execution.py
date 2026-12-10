@@ -288,13 +288,13 @@ async def _run_agent_loop(
     event_sink: StreamEventSink | None,
     hooks: RunHooks[dict[str, Any]] | None,
 ) -> RunResultBase | None:
-    # A steerable autonomous run has a human attached through the web control
-    # channel: interrupt the current turn so a message lands on the agent it was
-    # addressed to, root or sub-agent, instead of waiting out the turn.
+    # In a steerable autonomous run (a human attached through the web control
+    # channel) only that human's messages interrupt a turn; see
+    # ``AgentCoordinator.send``.
     await coordinator.attach_runtime(
         agent_id,
         session=session,
-        interrupt_on_message=interactive or coordinator.steerable,
+        interrupt_on_message=interactive,
         resumable=interactive,
     )
     result: RunResultBase | None = None

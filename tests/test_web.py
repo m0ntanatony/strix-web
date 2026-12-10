@@ -23,6 +23,7 @@ from strix.interface.web.auth import WebAuth, hash_password
 from strix.interface.web.control import (
     ControlUnavailableError,
     ScanControlServer,
+    ScanEndingError,
     call_control,
     control_file,
     read_control,
@@ -150,8 +151,10 @@ def web(
     tmp_path: Path, fake_scan: list[str], config_file: Path, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[tuple[Client, WebState]]:
     del config_file
-    # WebState exports its custom skills dir; restore the environment afterwards.
-    monkeypatch.delenv("STRIX_SKILLS_DIR", raising=False)
+    # WebState exports its custom skills dir. Setting it first makes monkeypatch
+    # restore the variable (to unset) afterwards; delenv alone records nothing.
+    monkeypatch.setenv("STRIX_SKILLS_DIR", "")
+    monkeypatch.delenv("STRIX_SKILLS_DIR")
     monkeypatch.setenv("STRIX_MCP_CONFIG", str(tmp_path / "mcp-servers.json"))
     data_dir = tmp_path / "data"
     data_dir.mkdir()
@@ -695,13 +698,31 @@ def test_steerable_run_interrupts_and_resumes_any_agent() -> None:
         coordinator.steerable = True
         await coordinator.register("root", "strix", None)
         await coordinator.register("child", "recon", "root")
-        # Autonomous: interrupt_on_message follows ``steerable``, not interactive.
-        await coordinator.attach_runtime(
-            "child", interrupt_on_message=coordinator.steerable, resumable=False
-        )
-        assert coordinator.runtimes["child"].interrupt_on_message is True
+        # Autonomous: the runtime itself does not interrupt on messages...
+        await coordinator.attach_runtime("child", interrupt_on_message=False, resumable=False)
+        await coordinator.attach_runtime("root", interrupt_on_message=False, resumable=False)
 
+        class Stream:
+            def __init__(self) -> None:
+                self.cancelled: list[str] = []
+
+            def cancel(self, mode: str) -> None:
+                self.cancelled.append(mode)
+
+        root_stream, child_stream = Stream(), Stream()
+        coordinator.runtimes["root"].stream = root_stream  # type: ignore[assignment]
+        coordinator.runtimes["child"].stream = child_stream  # type: ignore[assignment]
+
+        # ...a sub-agent reporting back must not cut its parent's turn short:
+        # an autonomous loop ends on an interrupted turn, and with the root
+        # the whole scan would end.
+        assert await coordinator.send("root", {"from": "child", "content": "done"})
+        assert root_stream.cancelled == []
+        await coordinator.consume_pending("root")
+
+        # ...but the operator's message interrupts the agent it addresses.
         assert await coordinator.send("child", {"from": "user", "content": "test /admin"})
+        assert child_stream.cancelled == ["immediate"]
         assert coordinator.statuses["child"] == "waiting"
         assert await coordinator.take_user_redirect("child") is True
         # The root was not addressed, so nothing is waiting for it.
@@ -716,6 +737,7 @@ def test_steerable_run_interrupts_and_resumes_any_agent() -> None:
         # A peer message is not a human redirect and must not revive an agent.
         await coordinator.send("child", {"from": "root", "content": "status?"})
         assert await coordinator.take_user_redirect("child") is False
+        assert child_stream.cancelled == ["immediate"]
 
     asyncio.run(scenario())
 
@@ -732,6 +754,25 @@ def test_control_channel_lists_every_agent_for_steering(
     assert listed["root"]["status"] == "running"
     assert listed["root"]["reachable"] is True
     assert listed["done"]["parent_id"] == "root"
+
+
+def test_a_request_racing_the_scan_shutdown_is_not_an_error(tmp_path: Path) -> None:
+    """The web UI polls approvals; the scan may cancel the call while exiting."""
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    server = ScanControlServer(tmp_path, _FakeCoordinator(), loop)
+
+    async def cancelled() -> None:
+        raise asyncio.CancelledError
+
+    with pytest.raises(ScanEndingError):
+        server._run(cancelled(), timeout=5)
+    loop.call_soon_threadsafe(loop.stop)
+    thread.join(5)
+    loop.close()
+    with pytest.raises(ScanEndingError):
+        server._run(cancelled(), timeout=5)
 
 
 # -- scan retry / rename --------------------------------------------------------

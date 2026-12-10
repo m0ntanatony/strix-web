@@ -873,7 +873,7 @@ export interface LabAdvisory {
 
 export interface LabComposeCandidate {
   file: string;
-  services: { name: string; ports: number[]; image: string | null; build: boolean }[];
+  services: { name: string; ports: number[]; image: string | null; build: boolean; infra?: boolean }[];
 }
 
 export interface LabRef {
