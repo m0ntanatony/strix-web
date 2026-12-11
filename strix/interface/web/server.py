@@ -47,6 +47,7 @@ from strix.interface.web.control import ControlUnavailableError, call_control, r
 from strix.interface.web.jobs import JobManager, LaunchError, LaunchRequest, valid_run_name
 from strix.interface.web.lab import Lab
 from strix.interface.web.lab_watch import Watcher
+from strix.interface.web.runcache import Encoded, EncodedCache, FileCache
 from strix.interface.web.transcripts import TranscriptCache
 
 
@@ -93,9 +94,8 @@ class WebState:
         self.lab = lab or Lab(data_dir, jobs)
         self.watcher = Watcher(self.lab)
         self.transcripts = TranscriptCache()
-        # Every open tab polls the scan list; answer them all from one read.
-        self._runs_lock = threading.Lock()
-        self._runs_cache: tuple[float, dict[str, Any]] | None = None
+        self.files = FileCache()
+        self._encoded = EncodedCache()
 
     # -- run helpers -----------------------------------------------------------
 
@@ -140,48 +140,90 @@ class WebState:
             "resumable": finished and status != "completed" and not active,
         }
 
+    # -- what the engine wrote, read once per change ----------------------------
+    #
+    # Values from ``self.files`` are shared between requests: copy before
+    # changing them.
+
+    def encoded(self, body: bytes) -> Encoded:
+        """ETag and gzip form of a response body, kept for large ones sent again."""
+        return self._encoded.get(body)
+
+    def record(self, run_dir: Path) -> dict[str, Any]:
+        """The run record (``read_run_summary``), without the per-request usage log."""
+
+        def build() -> dict[str, Any]:
+            record = read_run_summary(run_dir)
+            usage = record.get("llm_usage")
+            if isinstance(usage, dict):
+                record["llm_usage"] = _usage_totals(usage)
+            return record
+
+        return dict(self.files.get(("record", str(run_dir)), [run_record_path(run_dir)], build))
+
+    def findings(self, run_dir: Path, *, include_hidden: bool = False) -> list[Any]:
+        """The scan's findings with the operator's edits and dismissals merged in."""
+        paths = [run_dir / "vulnerabilities.json", issues.overlay_path(self.data_dir, run_dir.name)]
+        return self.files.get(
+            ("findings", str(run_dir), include_hidden),
+            paths,
+            lambda: issues.apply_overlay(
+                read_vulnerabilities(run_dir),
+                issues.read_overlay(self.data_dir, run_dir.name),
+                include_hidden=include_hidden,
+            ),
+        )
+
+    def report(self, run_dir: Path) -> str:
+        return self.files.get(
+            ("report", str(run_dir)),
+            [run_dir / "penetration_test_report.md"],
+            lambda: read_report_markdown(run_dir),
+        )
+
     def summary_payload(self, run_dir: Path) -> dict[str, Any]:
-        record = read_run_summary(run_dir)
+        record = self.record(run_dir)
         activity = self.run_activity(run_dir, record)
         record["finished"] = activity["finished"]
         record["status"] = activity["status"]
         activity["stop_reason"] = self.stop_reason(run_dir, activity)
         record["web"] = activity
-        usage = record.get("llm_usage")
-        if isinstance(usage, dict):
-            record["llm_usage"] = _usage_totals(usage)
         return record
 
     def stop_reason(self, run_dir: Path, activity: dict[str, Any]) -> dict[str, str] | None:
         """Why this run is not running, read back from what the engine wrote."""
-        return stops.explain_stop(run_dir, activity, self.jobs.log_path(run_dir.name))
+        if activity.get("active") or not activity.get("finished"):
+            return None  # nothing to explain, and nothing to read
+        log = self.jobs.log_path(run_dir.name)
+        key = ("stop", str(run_dir), activity.get("status"), bool(activity.get("stale")))
+        return self.files.get(
+            key,
+            [run_dir / "coverage.json", log],
+            lambda: stops.explain_stop(run_dir, activity, log),
+        )
 
-    def runs_payload(self) -> dict[str, Any]:
-        with self._runs_lock:
-            cached = self._runs_cache
-            if cached is not None and time.monotonic() - cached[0] < _RUNS_CACHE_SECONDS:
-                return cached[1]
-            payload = self._build_runs_payload()
-            self._runs_cache = (time.monotonic(), payload)
-            return payload
-
-    def forget_runs(self) -> None:
-        """An action changed a scan: the next list is read fresh."""
-        with self._runs_lock:
-            self._runs_cache = None
-
-    def _build_runs_payload(self) -> dict[str, Any]:
-        runs = []
-        for run_dir in self.run_dirs():
+    def _list_entry(self, run_dir: Path) -> dict[str, Any]:
+        def build() -> dict[str, Any]:
             entry = run_list_entry(run_dir)
-            activity = self.run_activity(run_dir, read_run_summary(run_dir))
             # Counts the operator sees in the list must match the Issues tab:
             # both honour their edits and dismissals.
             overlay = issues.read_overlay(self.data_dir, run_dir.name)
             if overlay["edits"] or overlay["hidden"]:
-                entry["severity_counts"] = severity_counts(
-                    issues.apply_overlay(read_vulnerabilities(run_dir), overlay)
-                )
+                entry["severity_counts"] = severity_counts(self.findings(run_dir))
+            return entry
+
+        paths = [
+            run_record_path(run_dir),
+            run_dir / "vulnerabilities.json",
+            issues.overlay_path(self.data_dir, run_dir.name),
+        ]
+        return dict(self.files.get(("entry", str(run_dir)), paths, build))
+
+    def runs_payload(self) -> dict[str, Any]:
+        runs = []
+        for run_dir in self.run_dirs():
+            entry = self._list_entry(run_dir)
+            activity = self.run_activity(run_dir, self.record(run_dir))
             entry.update(
                 title=(activity["job"] or {}).get("title"),
                 lab=(activity["job"] or {}).get("lab"),
@@ -200,9 +242,9 @@ class WebState:
         }
 
 
-_RUNS_CACHE_SECONDS = 2.0
 # Smaller bodies are not worth compressing.
 _GZIP_MIN_BYTES = 2048
+_COMPRESSIBLE = {".js", ".css", ".html", ".svg", ".json", ".map", ".txt"}
 
 
 def _usage_totals(usage: dict[str, Any]) -> dict[str, Any]:
@@ -262,23 +304,52 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
         def _send_json(
             self, status: HTTPStatus, payload: Any, headers: dict[str, str] | None = None
         ) -> None:
-            body = json.dumps(payload).encode("utf-8")
+            self._send_json_body(status, json.dumps(payload).encode("utf-8"), headers)
+
+        def _send_json_body(
+            self, status: HTTPStatus, body: bytes, headers: dict[str, str] | None = None
+        ) -> None:
+            # A poller that already holds this exact answer gets "not modified"
+            # and no body. Responses stay no-store, so the browser never keeps
+            # them on disk; the UI holds the last body in memory (etagFetch.ts).
+            etag = None
+            if self.command == "GET" and status == HTTPStatus.OK:
+                etag = state.encoded(body).etag
+                if self.headers.get("If-None-Match") == etag:
+                    self.send_response(HTTPStatus.NOT_MODIFIED)
+                    self.send_header("ETag", etag)
+                    self.send_header("Cache-Control", "no-store")
+                    self._timing()
+                    for key, value in (headers or {}).items():
+                        self.send_header(key, value)
+                    self.end_headers()
+                    return
             compress = len(body) >= _GZIP_MIN_BYTES and "gzip" in self.headers.get(
                 "Accept-Encoding", ""
             )
             if compress:
-                body = gzip.compress(body, compresslevel=5)
+                body = state.encoded(body).gzipped()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("Vary", "Accept-Encoding")
+            if etag:
+                self.send_header("ETag", etag)
+            self._timing()
             if compress:
                 self.send_header("Content-Encoding", "gzip")
             for key, value in (headers or {}).items():
                 self.send_header(key, value)
             self.end_headers()
             self.wfile.write(body)
+
+        def _timing(self) -> None:
+            """How long the server took, for measuring a deployment from outside."""
+            started = getattr(self, "_started", None)
+            if started is not None:
+                took = (time.perf_counter() - started) * 1000
+                self.send_header("Server-Timing", f"app;dur={took:.1f}")
 
         def _send_bytes(self, data: bytes, content_type: str, filename: str | None = None) -> None:
             self.send_response(HTTPStatus.OK)
@@ -351,6 +422,7 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
         # -- dispatch --------------------------------------------------------------
 
         def do_GET(self) -> None:
+            self._started = time.perf_counter()
             parts = urlsplit(self.path)
             try:
                 if parts.path.startswith("/api/"):
@@ -364,8 +436,8 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "internal error"})
 
         def do_POST(self) -> None:
+            self._started = time.perf_counter()
             path = urlsplit(self.path).path
-            state.forget_runs()
             try:
                 self._post_api(path)
             except BrokenPipeError:
@@ -413,10 +485,15 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 if not valid_run_name(name):
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown run"})
                     return
-                self._send_json(
-                    HTTPStatus.OK,
-                    {"log": state.jobs.read_log(name), "job": state.jobs.job_status(name)},
-                )
+                start = (query.get("from") or [""])[0]
+                if start.isdigit():
+                    # Only what was written since the reader's last offset.
+                    text, end, reset = state.jobs.read_log_from(name, int(start))
+                    payload = {"log": text, "offset": end, "reset": reset}
+                else:
+                    text, end, _ = state.jobs.read_log_from(name, -1)
+                    payload = {"log": text, "offset": end, "reset": True}
+                self._send_json(HTTPStatus.OK, {**payload, "job": state.jobs.job_status(name)})
             elif path == "/api/lab" or path.startswith("/api/lab/"):
                 status, payload = lab_routes.handle_get(state.lab, path, query)
                 self._send_json(status, payload)
@@ -434,19 +511,14 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
             if path == "/api/run":
                 self._send_json(HTTPStatus.OK, state.summary_payload(run_dir))
             elif path == "/api/vulnerabilities":
-                # Operator edits live outside the scan's own file; merge them in.
-                overlay = issues.read_overlay(state.data_dir, run_dir.name)
-                findings = issues.apply_overlay(
-                    read_vulnerabilities(run_dir),
-                    overlay,
-                    include_hidden=(query.get("hidden") or [""])[0] == "1",
-                )
-                self._send_json(HTTPStatus.OK, findings)
+                # Operator edits live outside the scan's own file; merged in.
+                hidden = (query.get("hidden") or [""])[0] == "1"
+                self._send_json(HTTPStatus.OK, state.findings(run_dir, include_hidden=hidden))
             elif path == "/api/report":
-                self._send_json(HTTPStatus.OK, {"markdown": read_report_markdown(run_dir)})
+                self._send_json(HTTPStatus.OK, {"markdown": state.report(run_dir)})
             elif path == "/api/transcript":
                 cursor = (query.get("cursor") or [""])[0] or None
-                self._send_json(HTTPStatus.OK, state.transcripts.payload(run_dir, cursor))
+                self._send_json_body(HTTPStatus.OK, state.transcripts.body(run_dir, cursor))
             elif path == "/api/approvals":
                 try:
                     payload = call_control(run_dir, "/approvals", timeout=6)
@@ -743,11 +815,11 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
             self._send_json(HTTPStatus.OK, {"ok": True, "delivery": "resumed"})
 
         def run_is_active(self, run_dir: Path) -> bool:
-            return bool(state.run_activity(run_dir, read_run_summary(run_dir))["active"])
+            return bool(state.run_activity(run_dir, state.record(run_dir))["active"])
 
         def _snapshot_root(self, run_dir: Path) -> str | None:
             """The root agent recorded in the run's own state, with no scan running."""
-            for agent in state.transcripts.payload(run_dir)["agents"]:
+            for agent in state.transcripts.agents(run_dir):
                 if isinstance(agent, dict) and not agent.get("parent_id"):
                     return str(agent.get("id"))
             return None
@@ -829,11 +901,22 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
             if not target.is_file():
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
                 return
-            content = target.read_bytes()
             content_type, _ = mimetypes.guess_type(str(target))
+            gzipped = "gzip" in self.headers.get("Accept-Encoding", "") and (
+                target.suffix in _COMPRESSIBLE
+            )
+            # The bundle is read (and compressed) once per build, not per request.
+            content = state.files.get(
+                ("static", str(target), gzipped),
+                [target],
+                lambda: gzip.compress(target.read_bytes(), 9) if gzipped else target.read_bytes(),
+            )
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", content_type or "application/octet-stream")
             self.send_header("Content-Length", str(len(content)))
+            self.send_header("Vary", "Accept-Encoding")
+            if gzipped:
+                self.send_header("Content-Encoding", "gzip")
             if target.name == "index.html":
                 self.send_header("Cache-Control", "no-store")
             else:

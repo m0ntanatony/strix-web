@@ -1,20 +1,30 @@
-"""Agent transcripts for the web UI, rebuilt only when a run's files change.
+"""Agent transcripts for the web UI, read incrementally from the engine's files.
 
-Building a transcript reads a run's whole ``agents.db`` and replays every
-message: seconds of CPU for a long scan, and megabytes of JSON. The web UI
-polls it while a scan runs, so a few open tabs on two live scans kept the server
-busy rebuilding the same thing and every other request waited behind them.
+A transcript is the engine's own projection (``TuiLiveView``) of a run's
+``agents.json`` and ``agents.db``. Building it from scratch reads every message
+the scan ever stored: seconds of CPU and tens of MB of reads on a long scan, and
+the UI polls it while the scan runs.
 
-Here each run's transcript is built once per change of its files (and at most
-once a second while they change), and a poller that passes back the ``cursor``
-of its last answer gets only the events that are new or changed since then.
+Each run therefore keeps one live view. When the run's files change, only the
+rows added to ``agents.db`` since the last read are fed into the view, the way
+the view itself replays history. A poller that passes back the ``cursor`` of
+its last answer gets only the events that are new or changed since then.
+
+The engine sometimes rewrites an agent's session (context compaction clears it
+and stores a summary). That shows up as a session whose first row or row count
+moved, and the run is then rebuilt in full. So is any error from the view's
+internals, which this module uses but does not own: if upstream changes them,
+transcripts fall back to the full rebuild (``build_run_state``), slower but
+correct.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import secrets
+import sqlite3
 import threading
 import time
 from collections import OrderedDict
@@ -22,7 +32,9 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from strix.core.paths import run_record_path, runtime_state_dir
-from strix.interface.tui.approval_history import _history_path
+from strix.interface.tui.approval_history import _history_path, read_approval_history
+from strix.interface.tui.history import _sqlite_timestamp_to_iso
+from strix.interface.tui.live_view import TuiLiveView
 from strix.interface.viewer.transcript import build_run_state
 
 
@@ -31,12 +43,16 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
+logger = logging.getLogger(__name__)
+
 # Cursors from before a server restart mean nothing to this process.
 _BOOT = secrets.token_hex(4)
 _MIN_REBUILD_SECONDS = 1.0
 _MAX_RUNS = 8
 
 Signature = tuple[tuple[str, int, int], ...]
+# session -> (first row id, last row id, row count)
+Marks = dict[str, tuple[int, int, int]]
 
 
 def _signature(run_dir: Path) -> Signature:
@@ -65,91 +81,352 @@ def _fingerprint(event: Any) -> str:
     return hashlib.blake2b(raw, digest_size=12).hexdigest()
 
 
+class _Rewritten(Exception):  # noqa: N818 - a signal, not an error
+    """A session was rewritten (compaction): rebuild the run in full."""
+
+
+# -- reading the engine's files ----------------------------------------------------
+
+
+def _read_agents(run_dir: Path) -> dict[str, dict[str, Any]]:
+    """``agents.json`` as {agent_id: {name, parent_id, status, error}}."""
+    try:
+        data = json.loads((runtime_state_dir(run_dir) / "agents.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    statuses = data.get("statuses") if isinstance(data, dict) else None
+    if not isinstance(statuses, dict):
+        return {}
+
+    def lookup(key: str) -> dict[str, Any]:
+        value = data.get(key)
+        return value if isinstance(value, dict) else {}
+
+    names, parents, errors = lookup("names"), lookup("parent_of"), lookup("errors")
+    return {
+        agent_id: {
+            "name": names.get(agent_id, agent_id),
+            "parent_id": parents.get(agent_id),
+            "status": str(status),
+            "error": errors.get(agent_id),
+        }
+        for agent_id, status in statuses.items()
+        if isinstance(agent_id, str)
+    }
+
+
+def _connect(run_dir: Path) -> sqlite3.Connection | None:
+    db = runtime_state_dir(run_dir) / "agents.db"
+    if not db.exists():
+        return None
+    # Read-only, as the engine's own reader does: the scan writes this WAL
+    # database from another process, and a reader must never lock it.
+    return sqlite3.connect(f"file:{db}?mode=ro", uri=True, check_same_thread=False)
+
+
+def _session_marks(conn: sqlite3.Connection) -> Marks:
+    rows = conn.execute(
+        "select session_id, min(id), max(id), count(*) from agent_messages group by session_id"
+    ).fetchall()
+    return {str(s): (int(lo), int(hi), int(n)) for s, lo, hi, n in rows}
+
+
+# -- one run ----------------------------------------------------------------------
+
+
 @dataclass
-class _Entry:
+class _Run:
     lock: threading.Lock = field(default_factory=threading.Lock)
     signature: Signature | None = None
     built_at: float = 0.0
+    epoch: int = 0
     generation: int = 0
+    # Incremental mode: the engine's live view and how far into agents.db it is.
+    view: TuiLiveView | None = None
+    marks: Marks = field(default_factory=dict)
+    tasked: set[str] = field(default_factory=set)
+    agents_seen: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Fallback mode: the last full build.
     state: dict[str, Any] = field(default_factory=dict)
-    # event id -> (fingerprint, generation it last changed in)
-    marks: dict[str, tuple[str, int]] = field(default_factory=dict)
+    # event id -> (fingerprint or version, generation it last changed in)
+    changed: dict[str, tuple[Any, int]] = field(default_factory=dict)
+    approvals: list[Any] = field(default_factory=list)
+    full_body: tuple[int, int, bytes] | None = None
 
 
 class TranscriptCache:
     def __init__(self, build: Callable[[Path], dict[str, Any]] | None = None) -> None:
-        self._build = build or build_run_state
+        # A custom builder (tests, fixtures) always uses the full-rebuild path.
+        self._build = build
         self._lock = threading.Lock()
-        self._entries: OrderedDict[str, _Entry] = OrderedDict()
+        self._runs: OrderedDict[str, _Run] = OrderedDict()
+        self._warned = False
 
-    def _entry(self, key: str) -> _Entry:
+    def _run(self, key: str) -> _Run:
         with self._lock:
-            entry = self._entries.get(key)
-            if entry is None:
-                entry = self._entries[key] = _Entry()
-            self._entries.move_to_end(key)
-            while len(self._entries) > _MAX_RUNS:
-                self._entries.popitem(last=False)
-            return entry
+            run = self._runs.get(key)
+            if run is None:
+                run = self._runs[key] = _Run()
+            self._runs.move_to_end(key)
+            while len(self._runs) > _MAX_RUNS:
+                self._runs.popitem(last=False)
+            return run
 
-    def _refresh(self, run_dir: Path, entry: _Entry) -> None:
-        """Rebuild when the files changed, but not more than once a second."""
+    # -- refresh ----------------------------------------------------------------
+
+    def _refresh(self, run_dir: Path, run: _Run) -> None:
         signature = _signature(run_dir)
-        if entry.signature == signature:
+        if run.signature == signature:
             return
-        if entry.signature is not None and time.monotonic() - entry.built_at < _MIN_REBUILD_SECONDS:
+        if run.signature is not None and time.monotonic() - run.built_at < _MIN_REBUILD_SECONDS:
             return
-        state = self._build(run_dir)
-        generation = entry.generation + 1
-        marks: dict[str, tuple[str, int]] = {}
+        if self._build is None:
+            try:
+                if run.view is None:
+                    self._hydrate(run_dir, run)
+                else:
+                    try:
+                        self._advance(run_dir, run)
+                    except _Rewritten:
+                        self._hydrate(run_dir, run)
+                run.approvals = read_approval_history(run_dir)
+            except Exception:
+                if not self._warned:
+                    self._warned = True
+                    logger.exception("incremental transcript failed; rebuilding in full instead")
+                run.view = None
+                self._full(run_dir, run, build_run_state)
+        else:
+            self._full(run_dir, run, self._build)
+        run.signature = signature
+        run.built_at = time.monotonic()
+
+    def _hydrate(self, run_dir: Path, run: _Run) -> None:
+        """Build the view from scratch, in the order the engine's own hydration uses.
+
+        ``TuiLiveView.hydrate_from_run_dir`` does the same steps, but it reads
+        the database in a snapshot of its own; here the rows and the record of
+        how far they go come from one snapshot, so none is lost or read twice.
+        The tests compare this with ``build_run_state`` to catch any drift.
+        """
+        view = TuiLiveView()
+        view._load_run_record(run_dir)  # the user's opening message (a private step of the view)
+        run.view = view
+        run.marks = {}
+        run.tasked = set()
+        run.agents_seen = {}
+        self._sync_agents(run_dir, run)
+        view.flush_user_instruction()
+        self._ingest(run_dir, run)
+        run.epoch += 1
+        run.generation += 1
+        run.changed = {str(e["id"]): (None, run.generation) for e in view.events}
+        run.state = {}
+        run.full_body = None
+
+    def _advance(self, run_dir: Path, run: _Run) -> None:
+        """Feed the view only what was added since the last read."""
+        view = run.view
+        assert view is not None
+        before = {str(e["id"]): e.get("version") for e in view.events}
+        agents_changed = self._sync_agents(run_dir, run)
+        self._ingest(run_dir, run)
+        changed = [
+            str(e["id"])
+            for e in view.events
+            if str(e["id"]) not in before or before[str(e["id"])] != e.get("version")
+        ]
+        if changed or agents_changed:
+            run.generation += 1
+            for event_id in changed:
+                run.changed[event_id] = (None, run.generation)
+            run.full_body = None
+
+    @staticmethod
+    def _sync_agents(run_dir: Path, run: _Run) -> bool:
+        """Apply ``agents.json`` to the view; True when anything changed."""
+        view = run.view
+        assert view is not None
+        agents = _read_agents(run_dir)
         changed = False
+        for agent_id, info in agents.items():
+            if run.agents_seen.get(agent_id) == info:
+                continue
+            changed = True
+            if agent_id not in view.agents:
+                view.upsert_agent(
+                    agent_id,
+                    name=info["name"],
+                    parent_id=info["parent_id"],
+                    status=info["status"],
+                    error_message=info["error"],
+                )
+            else:
+                view.upsert_agent(agent_id, status=info["status"], error_message=info["error"])
+        run.agents_seen = agents
+        return changed
+
+    def _ingest(self, run_dir: Path, run: _Run) -> None:
+        """Replay the rows of known agents that the view has not seen yet."""
+        view = run.view
+        assert view is not None
+        conn = _connect(run_dir)
+        if conn is None:
+            return
+        try:
+            # One read transaction: the row counts and the rows agree.
+            conn.execute("BEGIN")
+            marks = _session_marks(conn)
+            for session, (first, last, count) in run.marks.items():
+                now = marks.get(session)
+                # Ids are AUTOINCREMENT: a rewritten session starts at a new id.
+                if now is None or now[0] != first or now[1] < last or now[2] < count:
+                    raise _Rewritten
+            known = set(view.agents)
+            rows = self._new_rows(conn, run, marks, known)
+        finally:
+            conn.close()
+        for _, session, data, created in rows:
+            try:
+                item = json.loads(data)
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if not isinstance(item, dict):
+                continue
+            # As the engine's replay does: an agent's first user turn is its task.
+            first_user_turn = session not in run.tasked
+            if item.get("role") == "user" and item.get("type") in {None, "message"}:
+                run.tasked.add(session)
+            view._ingest_session_history_item(  # the view's own replay step
+                session,
+                item,
+                timestamp=_sqlite_timestamp_to_iso(created),
+                first_user_turn=first_user_turn,
+            )
+        run.marks = {s: m for s, m in marks.items() if s in known}
+
+    @staticmethod
+    def _new_rows(
+        conn: sqlite3.Connection, run: _Run, marks: Marks, known: set[str]
+    ) -> list[tuple[int, str, Any, Any]]:
+        """Rows of known agents past what was read, in the order the engine wrote them."""
+        rows: list[tuple[int, str, Any, Any]] = []
+        followed = {s for s in known if s in run.marks}
+        if any(marks[s][1] > run.marks[s][1] for s in followed if s in marks):
+            # Ids only grow, so every new row of a followed agent is past the
+            # newest row read so far.
+            since = max(run.marks[s][1] for s in followed)
+            rows.extend(
+                (int(r[0]), str(r[1]), r[2], r[3])
+                for r in conn.execute(
+                    "select id, session_id, message_data, created_at from agent_messages "
+                    "where id > ? order by id",
+                    (since,),
+                )
+                if str(r[1]) in followed
+            )
+        # Agents seen for the first time: all of their rows.
+        for session in known - followed:
+            if session not in marks:
+                continue
+            rows.extend(
+                (int(r[0]), session, r[2], r[3])
+                for r in conn.execute(
+                    "select id, session_id, message_data, created_at from agent_messages "
+                    "where session_id = ? order by id",
+                    (session,),
+                )
+            )
+        rows.sort(key=lambda r: r[0])
+        return rows
+
+    def _full(self, run_dir: Path, run: _Run, build: Callable[[Path], dict[str, Any]]) -> None:
+        """Fallback: the engine's full rebuild, with changes found by fingerprint."""
+        state = build(run_dir)
+        generation = run.generation + 1
+        changed: dict[str, tuple[Any, int]] = {}
+        any_change = False
         for event in state.get("events") or []:
             event_id = str(event.get("id")) if isinstance(event, dict) else ""
             fingerprint = _fingerprint(event)
-            previous = entry.marks.get(event_id)
+            previous = run.changed.get(event_id)
             if previous is not None and previous[0] == fingerprint:
-                marks[event_id] = previous
+                changed[event_id] = previous
             else:
-                marks[event_id] = (fingerprint, generation)
-                changed = True
-        if changed or len(marks) != len(entry.marks) or not entry.state:
-            entry.generation = generation
-        entry.state = state
-        entry.marks = marks
-        entry.signature = signature
-        entry.built_at = time.monotonic()
+                changed[event_id] = (fingerprint, generation)
+                any_change = True
+        if any_change or len(changed) != len(run.changed) or not run.state:
+            run.generation = generation
+            run.full_body = None
+        if not run.state:
+            run.epoch += 1
+        run.state = state
+        run.changed = changed
+        run.approvals = list(state.get("approval_history") or [])
+
+    # -- answers ----------------------------------------------------------------
+
+    def _snapshot(self, run: _Run) -> tuple[list[Any], list[Any]]:
+        if run.view is not None:
+            return list(run.view.agents.values()), run.view.events
+        return list(run.state.get("agents") or []), list(run.state.get("events") or [])
+
+    def body(self, run_dir: Path, cursor: str | None = None) -> bytes:
+        """The transcript as JSON, or only what changed since ``cursor`` when still valid.
+
+        Serialized under the run's lock: the live view changes its events in place.
+        """
+        key = str(run_dir.resolve())
+        run = self._run(key)
+        with run.lock:
+            self._refresh(run_dir, run)
+            since = self._since(cursor, key, run)
+            new_cursor = f"{_BOOT}.{_run_tag(key)}.{run.epoch}.{run.generation}"
+            if since is None and run.full_body and run.full_body[:2] == (run.epoch, run.generation):
+                return run.full_body[2]
+            agents, events = self._snapshot(run)
+            if since is not None:
+                marks = run.changed
+                events = [e for e in events if marks.get(str(e.get("id")), (None, 0))[1] > since]
+            body = json.dumps(
+                {
+                    "agents": agents,
+                    "events": events,
+                    "approval_history": run.approvals,
+                    "cursor": new_cursor,
+                    "delta": since is not None,
+                },
+                default=str,
+            ).encode("utf-8")
+            if since is None:
+                run.full_body = (run.epoch, run.generation, body)
+            return body
 
     def payload(self, run_dir: Path, cursor: str | None = None) -> dict[str, Any]:
-        """The transcript, or only what changed since ``cursor`` when it is still valid."""
+        result: dict[str, Any] = json.loads(self.body(run_dir, cursor))
+        return result
+
+    def agents(self, run_dir: Path) -> list[dict[str, Any]]:
         key = str(run_dir.resolve())
-        entry = self._entry(key)
-        with entry.lock:
-            self._refresh(run_dir, entry)
-            state, marks, generation = entry.state, entry.marks, entry.generation
-        since = self._since(cursor, key, generation)
-        events = state.get("events") or []
-        if since is not None:
-            events = [e for e in events if marks.get(str(e.get("id")), ("", generation))[1] > since]
-        return {
-            "agents": state.get("agents") or [],
-            "events": events,
-            "approval_history": state.get("approval_history") or [],
-            "cursor": f"{_BOOT}.{_run_tag(key)}.{generation}",
-            "delta": since is not None,
-        }
+        run = self._run(key)
+        with run.lock:
+            self._refresh(run_dir, run)
+            return [dict(a) for a in self._snapshot(run)[0]]
 
     @staticmethod
-    def _since(cursor: str | None, key: str, generation: int) -> int | None:
+    def _since(cursor: str | None, key: str, run: _Run) -> int | None:
         if not cursor:
             return None
         parts = cursor.split(".")
-        if len(parts) != 3 or parts[0] != _BOOT or parts[1] != _run_tag(key):
+        if len(parts) != 4 or parts[0] != _BOOT or parts[1] != _run_tag(key):
             return None
         try:
-            since = int(parts[2])
+            epoch, since = int(parts[2]), int(parts[3])
         except ValueError:
             return None
-        return since if 0 <= since <= generation else None
+        if epoch != run.epoch or not 0 <= since <= run.generation:
+            return None
+        return since
 
 
 def _run_tag(key: str) -> str:

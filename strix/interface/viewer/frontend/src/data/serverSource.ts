@@ -1,3 +1,4 @@
+import { forgetCached, getJsonCached } from "@/lib/etagFetch";
 import type { Vulnerability } from "@/types/issues";
 import {
   parseRunJson,
@@ -140,6 +141,11 @@ async function getJson(path: string): Promise<unknown> {
   return res.json();
 }
 
+/** Like getJson, but a poll whose answer did not change costs no download or parsing. */
+function getJsonOnce<T>(path: string, parse: (raw: unknown) => T): Promise<T> {
+  return getJsonCached(path, parse, noteUnauthorized);
+}
+
 /** Build a ``?run=<name>`` suffix for run-scoped data endpoints. */
 function runQuery(runName?: string | null): string {
   return runName ? `?run=${encodeURIComponent(runName)}` : "";
@@ -150,11 +156,12 @@ export async function fetchRunSummary(runName?: string | null): Promise<{
   raw: Record<string, unknown>;
   finished: boolean;
 }> {
-  const raw = (await getJson("/api/run" + runQuery(runName))) as Record<string, unknown>;
-  // parseRunJson tolerates extra keys and takes raw TEXT.
-  const summary = parseRunJson(JSON.stringify(raw));
-  const finished = raw.finished === true;
-  return { summary, raw, finished };
+  return getJsonOnce("/api/run" + runQuery(runName), (value) => {
+    const raw = value as Record<string, unknown>;
+    // parseRunJson tolerates extra keys and takes raw TEXT.
+    const summary = parseRunJson(JSON.stringify(raw));
+    return { summary, raw, finished: raw.finished === true };
+  });
 }
 
 export async function fetchVulnerabilities(
@@ -164,13 +171,14 @@ export async function fetchVulnerabilities(
 ): Promise<Vulnerability[]> {
   const query = runQuery(runName);
   const hidden = options?.includeHidden ? (query ? "&hidden=1" : "?hidden=1") : "";
-  const arr = await getJson("/api/vulnerabilities" + query + hidden);
-  return parseVulnerabilitiesJson(JSON.stringify(arr), runId);
+  // The run id is fixed per run, so the URL alone identifies the parsed list.
+  return getJsonOnce(`/api/vulnerabilities${query}${hidden}`, (arr) =>
+    parseVulnerabilitiesJson(JSON.stringify(arr), runId)
+  );
 }
 
 export async function fetchReportMarkdown(runName?: string | null): Promise<string | null> {
-  const obj = (await getJson("/api/report" + runQuery(runName))) as { markdown?: string };
-  return obj?.markdown ?? null;
+  return getJsonOnce("/api/report" + runQuery(runName), (obj) => (obj as { markdown?: string })?.markdown ?? null);
 }
 
 export async function fetchTranscript(runName?: string | null, cursor?: string | null): Promise<Transcript> {
@@ -327,13 +335,15 @@ async function postJson(
 }
 
 export async function fetchRuns(): Promise<RunsPayload> {
-  const obj = (await getJson("/api/runs")) as Partial<RunsPayload>;
-  return {
-    locked: obj?.locked ?? true,
-    count: typeof obj?.count === "number" ? obj.count : 0,
-    runs: Array.isArray(obj?.runs) ? (obj.runs as RunListEntry[]) : [],
-    pending: Array.isArray(obj?.pending) ? (obj.pending as PendingJob[]) : [],
-  };
+  return getJsonOnce("/api/runs", (value) => {
+    const obj = value as Partial<RunsPayload>;
+    return {
+      locked: obj?.locked ?? true,
+      count: typeof obj?.count === "number" ? obj.count : 0,
+      runs: Array.isArray(obj?.runs) ? (obj.runs as RunListEntry[]) : [],
+      pending: Array.isArray(obj?.pending) ? (obj.pending as PendingJob[]) : [],
+    };
+  });
 }
 
 export interface Capabilities {
@@ -461,6 +471,7 @@ export async function login(username: string, password: string): Promise<ActionR
 
 export async function logout(): Promise<void> {
   await postJson("/api/web/logout", {});
+  forgetCached();
 }
 
 export interface LaunchParams {
@@ -529,12 +540,27 @@ export interface JobStatus {
   has_log: boolean;
 }
 
-export async function fetchScanLog(run: string): Promise<{ log: string; job: JobStatus | null }> {
-  const obj = (await getJson("/api/scans/log?run=" + encodeURIComponent(run))) as {
+/**
+ * The process log. With ``from`` (the ``offset`` of the last answer) only the
+ * text written since; ``reset`` means start over with this text.
+ */
+export async function fetchScanLog(
+  run: string,
+  from?: number | null
+): Promise<{ log: string; job: JobStatus | null; offset: number; reset: boolean }> {
+  const since = from != null ? `&from=${from}` : "";
+  const obj = (await getJson("/api/scans/log?run=" + encodeURIComponent(run) + since)) as {
     log?: string;
     job?: JobStatus | null;
+    offset?: number;
+    reset?: boolean;
   };
-  return { log: obj.log ?? "", job: obj.job ?? null };
+  return {
+    log: obj.log ?? "",
+    job: obj.job ?? null,
+    offset: typeof obj.offset === "number" ? obj.offset : 0,
+    reset: obj.reset !== false,
+  };
 }
 
 export interface SettingField {

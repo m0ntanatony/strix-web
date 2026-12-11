@@ -233,6 +233,15 @@ function DownloadMenu({ run, finished }: { run: string; finished: boolean }) {
   );
 }
 
+/** The log view keeps about the last MB; older text is in the file. */
+const LOG_KEEP_CHARS = 1_000_000;
+
+function keepTail(text: string): string {
+  if (text.length <= LOG_KEEP_CHARS) return text;
+  const cut = text.indexOf("\n", text.length - LOG_KEEP_CHARS);
+  return text.slice(cut >= 0 ? cut + 1 : text.length - LOG_KEEP_CHARS);
+}
+
 /** Tails a web-launched scan's stdout/stderr, polling while it is active. */
 export function ScanLogView({ run, embedded = false }: { run: string; embedded?: boolean }) {
   const [log, setLog] = useState("");
@@ -244,11 +253,20 @@ export function ScanLogView({ run, embedded = false }: { run: string; embedded?:
   useEffect(() => {
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    // Where the text held so far ends in the file: each poll fetches only what follows.
+    let offset: number | null = null;
+    setLog("");
     const tick = async () => {
+      if (document.hidden) {
+        timer = setTimeout(tick, 2000);
+        return;
+      }
       try {
-        const data = await fetchScanLog(run);
+        const data = await fetchScanLog(run, offset);
         if (cancelled) return;
-        setLog(data.log);
+        offset = data.offset;
+        if (data.reset) setLog(data.log);
+        else if (data.log) setLog((prev) => keepTail(prev + data.log));
         setJob(data.job);
         setError(null);
         if (data.job?.active) timer = setTimeout(tick, 2000);

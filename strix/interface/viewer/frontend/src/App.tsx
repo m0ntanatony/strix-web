@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   AlertCircle,
@@ -65,12 +65,18 @@ import { TrustToast } from "@/components/TrustToast";
 import FeedbackView from "@/components/FeedbackView";
 import { ProInlineCta } from "@/components/ProCta";
 import { useWebMode } from "@/lib/web-mode";
-import LaunchScanView from "@/components/web/LaunchScanView";
-import SettingsView from "@/components/web/SettingsView";
 import { RunControls, ScanLogView } from "@/components/web/RunControls";
 import WebSidebar from "@/components/web/WebSidebar";
-import LabView from "@/components/lab/LabView";
 import { ActivityView } from "@/components/web/activity/ActivityView";
+
+// Views off the first screen load on first use, keeping the initial bundle small.
+const LaunchScanView = lazy(() => import("@/components/web/LaunchScanView"));
+const SettingsView = lazy(() => import("@/components/web/SettingsView"));
+const LabView = lazy(() => import("@/components/lab/LabView"));
+
+function ViewLoading() {
+  return <p className="py-10 text-center text-sm text-[#666]">Loading…</p>;
+}
 
 export type View =
   | "overview"
@@ -551,11 +557,17 @@ export default function App() {
             className="animate-page-in space-y-6"
           >
           {view === "launch" && web ? (
-            <LaunchScanView onLaunched={onLaunched} />
+            <Suspense fallback={<ViewLoading />}>
+              <LaunchScanView onLaunched={onLaunched} />
+            </Suspense>
           ) : view === "settings" && web ? (
-            <SettingsView />
+            <Suspense fallback={<ViewLoading />}>
+              <SettingsView />
+            </Suspense>
           ) : view === "lab" && web ? (
-            <LabView onOpenRun={openRunFromList} onLaunched={onLaunched} />
+            <Suspense fallback={<ViewLoading />}>
+              <LabView onOpenRun={openRunFromList} onLaunched={onLaunched} />
+            </Suspense>
           ) : view === "log" && web && !run ? (
             shownRunName ? (
               <div className="space-y-5">

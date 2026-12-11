@@ -694,6 +694,7 @@ def test_steerable_run_interrupts_and_resumes_any_agent() -> None:
     parks the agent and ends it. ``take_user_redirect`` is what the driver
     loops on to pick the message up instead.
     """
+
     async def scenario() -> None:
         coordinator = AgentCoordinator()
         coordinator.steerable = True
@@ -1249,3 +1250,92 @@ def test_large_json_is_gzipped_for_clients_that_accept_it(web: tuple[Client, Web
     status, plain, headers = client.request("/api/vulnerabilities?run=big-run")
     assert "Content-Encoding" not in headers
     assert len(plain) == 50
+
+
+def test_unchanged_answers_are_not_sent_again(web: tuple[Client, WebState]) -> None:
+    client, state = web
+    run_dir = _make_run(state.data_dir, "etag-run")
+    client.login()
+    for path in (
+        "/api/run?run=etag-run",
+        "/api/vulnerabilities?run=etag-run",
+        "/api/report?run=etag-run",
+        "/api/runs",
+    ):
+        status, _, headers = client.request(path)
+        assert status == 200
+        etag = headers["ETag"]
+        assert "Server-Timing" in headers
+        status, body, headers = client.request(path, headers={"If-None-Match": etag})
+        assert (status, body) == (304, b""), path
+        assert headers["ETag"] == etag
+    # The engine writes a new finding: the answer changes, and so does its tag.
+    _, _, headers = client.request("/api/vulnerabilities?run=etag-run")
+    old = headers["ETag"]
+    findings = [{"id": "v1", "title": "XSS", "severity": "high"}, {"id": "v2", "title": "SQLi"}]
+    (run_dir / "vulnerabilities.json").write_text(json.dumps(findings))
+    status, body, headers = client.request(
+        "/api/vulnerabilities?run=etag-run", headers={"If-None-Match": old}
+    )
+    assert status == 200
+    assert [v["id"] for v in body] == ["v1", "v2"]
+    assert headers["ETag"] != old
+
+
+def test_engine_files_are_read_once_per_change(web: tuple[Client, WebState]) -> None:
+    client, state = web
+    run_dir = _make_run(state.data_dir, "cached-run")
+    client.login()
+    client.request("/api/run?run=cached-run")
+    misses = state.files.misses
+    for _ in range(3):
+        client.request("/api/run?run=cached-run")
+        client.request("/api/runs")
+    client.request("/api/runs")
+    first_list = state.files.misses
+    client.request("/api/runs")
+    assert state.files.misses == first_list  # nothing changed: nothing re-read
+    assert state.files.misses - misses <= 3  # the list entry and its findings, once
+    record = json.loads((run_dir / "run.json").read_text())
+    record["scan_mode"] = "deep"
+    (run_dir / "run.json").write_text(json.dumps(record))
+    _, summary = client.get("/api/run?run=cached-run")
+    assert summary["scan_mode"] == "deep"
+
+
+def test_the_process_log_is_read_from_an_offset(web: tuple[Client, WebState]) -> None:
+    client, state = web
+    client.login()
+    log = state.jobs.log_path("log-run")
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_bytes(b"first line\n")
+    _, first = client.get("/api/scans/log?run=log-run")
+    assert first["log"] == "first line\n"
+    assert first["reset"] is True
+    # Appended text, ending in half of a two-byte character.
+    euro = "é".encode()
+    with log.open("ab") as handle:
+        handle.write(b"second " + euro[:1])
+    _, more = client.get(f"/api/scans/log?run=log-run&from={first['offset']}")
+    assert (more["log"], more["reset"]) == ("second ", False)
+    with log.open("ab") as handle:
+        handle.write(euro[1:] + b" done\n")
+    _, rest = client.get(f"/api/scans/log?run=log-run&from={more['offset']}")
+    assert rest["log"] == "é done\n"
+    # The log was replaced (a retry): the reader is told to start over.
+    log.write_bytes(b"new\n")
+    _, fresh = client.get(f"/api/scans/log?run=log-run&from={rest['offset']}")
+    assert (fresh["log"], fresh["reset"]) == ("new\n", True)
+
+
+def test_the_bundle_is_served_gzipped(web: tuple[Client, WebState]) -> None:
+    client, state = web
+    assets = sorted((state.assets_dir / "assets").glob("*.js"))
+    if not assets:
+        pytest.skip("no built bundle")
+    path = "/assets/" + assets[0].name
+    status, body, headers = client.request(path, headers={"Accept-Encoding": "gzip"})
+    assert status == 200
+    assert headers["Content-Encoding"] == "gzip"
+    assert gzip.decompress(body) == assets[0].read_bytes()
+    assert "immutable" in headers["Cache-Control"]

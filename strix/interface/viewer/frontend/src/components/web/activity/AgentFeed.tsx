@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowDown, ChevronRight, Flag, Loader2, MessageSquareQuote, ShieldAlert } from "lucide-react";
 import type { TranscriptEvent } from "@/data/serverSource";
 import Markdown from "@/components/live/tool-renderers/Markdown";
@@ -6,7 +6,7 @@ import { asRecord, coerce } from "@/components/live/AgentTranscript";
 import { getSeverityDot } from "@/lib/vulnerability-utils";
 import { cn } from "@/lib/utils";
 import { AgentCard } from "./AgentCard";
-import { agentEvents, buildFeed, itemText, type AgentIndex, type FeedItem } from "./model";
+import { agentEvents, buildFeed, itemText, reuseFeed, type AgentIndex, type FeedItem } from "./model";
 import { clock, ToolDetail, ToolRow, toolStatus } from "./ToolRow";
 import { toolTally } from "./toolSummary";
 
@@ -48,7 +48,12 @@ export function AgentFeed({
   live: boolean;
 }) {
   const mine = useMemo(() => agentEvents(events, agentId), [events, agentId]);
-  const items = useMemo(() => buildFeed(mine, index), [mine, index]);
+  const previous = useRef<FeedItem[]>([]);
+  const items = useMemo(() => {
+    const next = reuseFeed(previous.current, buildFeed(mine, index));
+    previous.current = next;
+    return next;
+  }, [mine, index]);
   const query = search.trim().toLowerCase();
   const visible = useMemo(() => {
     let list = items;
@@ -63,8 +68,15 @@ export function AgentFeed({
 
   // Open/closed overrides, by item or event id; they survive polling.
   const [toggles, setToggles] = useState<Record<string, boolean>>({});
-  const flip = (id: string, fallback: boolean) =>
-    setToggles((t) => ({ ...t, [id]: !(t[id] ?? fallback) }));
+  const flip = useCallback(
+    (id: string, fallback: boolean) => setToggles((t) => ({ ...t, [id]: !(t[id] ?? fallback) })),
+    []
+  );
+  // The parent's handlers, reached through a ref so the rows can stay memoized.
+  const handlers = useRef({ onOpenAgent, onOpenFinding });
+  handlers.current = { onOpenAgent, onOpenFinding };
+  const openAgent = useCallback((id: string) => handlers.current.onOpenAgent(id), []);
+  const openFinding = useCallback((title: string) => handlers.current.onOpenFinding?.(title), []);
 
   // Follow the bottom while it is in view.
   const scroller = useRef<HTMLDivElement>(null);
@@ -121,18 +133,21 @@ export function AgentFeed({
             </p>
           )}
           {shown.map((item) => (
-            <FeedEntry
-              key={item.id}
-              item={item}
-              index={index}
-              groupOpen={toggles[item.id] ?? groupOpenByDefault}
-              isOpen={(id) => toggles[id] ?? false}
-              flip={flip}
-              openAgents={openAgents}
-              onOpenAgent={onOpenAgent}
-              onOpenFinding={onOpenFinding}
-              compact={level !== "detailed"}
-            />
+            // Off-screen entries skip layout and paint; the size hint is
+            // replaced by the real one once an entry has been shown.
+            <div key={item.id} className="[contain-intrinsic-size:auto_40px] [content-visibility:auto]">
+              <FeedEntry
+                item={item}
+                index={index}
+                groupOpen={toggles[item.id] ?? groupOpenByDefault}
+                toggles={toggles}
+                flip={flip}
+                openAgents={openAgents}
+                onOpenAgent={openAgent}
+                onOpenFinding={onOpenFinding ? openFinding : undefined}
+                compact={level !== "detailed"}
+              />
+            </div>
           ))}
           {live && shown.length > 0 && !query && (
             <p className="flex items-center gap-2 px-2 pt-1 text-xs text-[#666]">
@@ -158,11 +173,28 @@ export function AgentFeed({
   );
 }
 
-function FeedEntry({
+/** Ids an entry's open state depends on: its own and its tool calls'. */
+function toggleIds(item: FeedItem): string[] {
+  return item.kind === "tools" ? [item.id, ...item.events.map((e) => e.id)] : [item.id];
+}
+
+/**
+ * An entry re-renders when its item changed (reuseFeed keeps unchanged ones),
+ * when one of its own toggles flipped, or, for agent cards, when the agents did.
+ */
+const FeedEntry = memo(FeedEntryView, (a, b) => {
+  if (a.item !== b.item || a.groupOpen !== b.groupOpen || a.compact !== b.compact) return false;
+  if (a.flip !== b.flip || a.onOpenAgent !== b.onOpenAgent || a.onOpenFinding !== b.onOpenFinding) return false;
+  if (a.toggles !== b.toggles && toggleIds(a.item).some((id) => a.toggles[id] !== b.toggles[id])) return false;
+  if (a.item.kind === "agent" && (a.index !== b.index || a.openAgents !== b.openAgents)) return false;
+  return true;
+});
+
+function FeedEntryView({
   item,
   index,
   groupOpen,
-  isOpen,
+  toggles,
   flip,
   openAgents,
   onOpenAgent,
@@ -172,13 +204,14 @@ function FeedEntry({
   item: FeedItem;
   index: AgentIndex;
   groupOpen: boolean;
-  isOpen: (id: string) => boolean;
+  toggles: Readonly<Record<string, boolean>>;
   flip: (id: string, fallback: boolean) => void;
   openAgents: ReadonlySet<string>;
   onOpenAgent: (id: string) => void;
   onOpenFinding?: (title: string) => void;
   compact: boolean;
 }) {
+  const isOpen = (id: string) => toggles[id] ?? false;
   switch (item.kind) {
     case "narration":
       return <Narration id={item.id} texts={item.texts} at={item.at} open={isOpen(item.id)} onToggle={() => flip(item.id, false)} />;

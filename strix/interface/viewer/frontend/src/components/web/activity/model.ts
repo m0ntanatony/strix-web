@@ -210,6 +210,36 @@ export function buildFeed(events: TranscriptEvent[], index: AgentIndex): FeedIte
   return items;
 }
 
+function sameList<T>(a: readonly T[], b: readonly T[]): boolean {
+  return a.length === b.length && a.every((x, i) => x === b[i]);
+}
+
+/**
+ * ``next`` with every item that did not change replaced by the previous object,
+ * so memoized rows re-render only for what a poll actually brought.
+ * (Events that did not change keep their identity across polls: mergeTranscript.)
+ */
+export function reuseFeed(prev: readonly FeedItem[], next: FeedItem[]): FeedItem[] {
+  if (prev.length === 0) return next;
+  const byId = new Map(prev.map((item) => [item.id, item]));
+  return next.map((item) => {
+    const old = byId.get(item.id);
+    if (!old || old.kind !== item.kind) return item;
+    switch (item.kind) {
+      case "narration":
+        return old.kind === "narration" && old.at === item.at && sameList(old.texts, item.texts) ? old : item;
+      case "hint":
+        return old.kind === "hint" && old.text === item.text && old.at === item.at ? old : item;
+      case "tools":
+        return old.kind === "tools" && sameList(old.events, item.events) ? old : item;
+      case "agent":
+        return old.kind === "agent" && old.event === item.event && old.childId === item.childId ? old : item;
+      default:
+        return "event" in old && old.event === item.event ? old : item;
+    }
+  });
+}
+
 /** Text of an item, for the panel's search box. */
 export function itemText(item: FeedItem): string {
   switch (item.kind) {

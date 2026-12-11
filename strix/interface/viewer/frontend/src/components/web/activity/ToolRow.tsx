@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { ChevronRight, Loader2 } from "lucide-react";
 import type { TranscriptEvent } from "@/data/serverSource";
 import type { ToolRendererProps } from "@/types/events";
@@ -38,7 +39,13 @@ export function ToolDetail({ event }: { event: TranscriptEvent }) {
 }
 
 /** One line per tool call; a click unfolds the full renderer below it. */
-export function ToolRow({
+/**
+ * One tool call. Re-renders only when its event or open state changes: callers
+ * pass an ``onToggle`` that depends on nothing but the event's id.
+ */
+export const ToolRow = memo(ToolRowView, (a, b) => a.event === b.event && a.open === b.open);
+
+function ToolRowView({
   event,
   open,
   onToggle,

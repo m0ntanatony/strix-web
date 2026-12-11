@@ -367,6 +367,35 @@ class JobManager:
         # Strip ANSI escape sequences Rich may still emit.
         return re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", text)
 
+    def read_log_from(self, name: str, offset: int) -> tuple[str, int, bool]:
+        """What the log gained since byte ``offset``: (text, new end, reset).
+
+        ``reset`` is set when the file is shorter than ``offset`` (replaced, e.g.
+        by a retry): the text is then a fresh tail and the reader starts over.
+        """
+        if not valid_run_name(name):
+            return "", 0, True
+        path = self.log_path(name)
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return "", 0, offset > 0
+        reset = offset < 0 or offset > size
+        start = max(0, size - _LOG_TAIL_MAX_BYTES) if reset else offset
+        if size - start > _LOG_TAIL_MAX_BYTES:
+            # Too far behind to catch up: a fresh tail is all that is useful.
+            start, reset = size - _LOG_TAIL_MAX_BYTES, True
+        try:
+            with path.open("rb") as handle:
+                handle.seek(start)
+                data = handle.read(size - start)
+        except OSError:
+            return "", offset, False
+        # Never split a UTF-8 character: an incomplete one waits for the next read.
+        cut = _complete_utf8(data)
+        text = data[:cut].decode("utf-8", errors="replace")
+        return re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", text), start + cut, reset
+
     # -- actions -------------------------------------------------------------
 
     def _unique_name(self, request: LaunchRequest) -> str:
@@ -629,6 +658,18 @@ def _default_strix_command() -> list[str]:
     if script.is_file():
         return [str(script)]
     return [sys.executable, "-c", "from strix.interface.main import main; main()"]
+
+
+def _complete_utf8(data: bytes) -> int:
+    """Length of the longest prefix of ``data`` that does not end inside a character."""
+    i, trailing = len(data) - 1, 0
+    while i >= 0 and trailing < 3 and (data[i] & 0xC0) == 0x80:
+        i, trailing = i - 1, trailing + 1
+    if i < 0 or data[i] < 0x80:
+        return len(data)
+    lead = data[i]
+    need = 2 if lead < 0xE0 else 3 if lead < 0xF0 else 4
+    return len(data) if trailing + 1 >= need else i
 
 
 def _pid_alive(pid: int) -> bool:

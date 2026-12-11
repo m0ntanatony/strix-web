@@ -79,6 +79,11 @@ def _store_path(data_dir: Path, run: str) -> Path:
     return data_dir / ".web" / "issues" / f"{run}.json"
 
 
+def overlay_path(data_dir: Path, run: str) -> Path:
+    """Where a run's operator edits live (watched by the server's read cache)."""
+    return _store_path(data_dir, run)
+
+
 def read_overlay(data_dir: Path, run: str) -> dict[str, Any]:
     try:
         data = json.loads(_store_path(data_dir, run).read_text(encoding="utf-8"))
