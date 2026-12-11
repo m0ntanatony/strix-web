@@ -16,7 +16,7 @@ import { cn } from "@/lib/utils";
 import { MenuDivider, MenuItem, Popover } from "@/components/web/Menu";
 
 const iconButton =
-  "inline-flex h-7 w-7 items-center justify-center rounded-md border border-[#2a2a2a] text-[#aaa] transition-colors hover:border-[#444] hover:bg-white/[0.05] hover:text-white disabled:opacity-40";
+  "press inline-flex h-7 w-7 items-center justify-center rounded-md border border-[#2a2a2a] text-[#aaa] hover:border-[#444] hover:bg-white/[0.05] hover:text-white disabled:opacity-40";
 
 const DOWNLOADS: { format: DownloadFormat; label: string }[] = [
   { format: "pdf", label: "PDF report" },
@@ -68,7 +68,7 @@ export function RunActions({
       {error && <span className="mr-1 max-w-[14rem] truncate text-xs text-red-400" title={error}>{error}</span>}
       {active ? (
         <button
-          className="inline-flex h-7 items-center gap-1.5 rounded-md border border-red-500/35 px-2.5 text-xs font-medium text-red-300 transition-colors hover:border-red-500/70 hover:bg-red-500/[0.06] disabled:opacity-40"
+          className="press inline-flex h-7 items-center gap-1.5 rounded-md border border-red-500/35 px-2.5 text-xs font-medium text-red-300 hover:border-red-500/70 hover:bg-red-500/[0.06] disabled:opacity-40"
           disabled={busy !== null}
           onClick={() => {
             if (window.confirm("Stop this scan? Findings so far are kept and it can be resumed.")) {
@@ -80,7 +80,7 @@ export function RunActions({
         </button>
       ) : info?.resumable ? (
         <button
-          className="inline-flex h-7 items-center gap-1.5 rounded-md border border-emerald-500/35 px-2.5 text-xs font-medium text-emerald-300 transition-colors hover:border-emerald-500/70 hover:bg-emerald-500/[0.06] disabled:opacity-40"
+          className="press inline-flex h-7 items-center gap-1.5 rounded-md border border-emerald-500/35 px-2.5 text-xs font-medium text-emerald-300 hover:border-emerald-500/70 hover:bg-emerald-500/[0.06] disabled:opacity-40"
           disabled={busy !== null}
           onClick={() => void act("resume", () => resumeScan(run))}
         >

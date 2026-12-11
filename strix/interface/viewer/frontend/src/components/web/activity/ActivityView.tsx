@@ -235,7 +235,7 @@ export function ActivityView({
             <div
               style={fullscreen ? undefined : { width: panelWidth }}
               className={cn(
-                "min-h-0 border-l border-[#1a1a1a]",
+                "animate-panel-in min-h-0 border-l border-[#1a1a1a]",
                 fullscreen ? "flex-1" : "max-lg:absolute max-lg:inset-0 max-lg:z-20 max-lg:!w-auto lg:flex-shrink-0"
               )}
             >

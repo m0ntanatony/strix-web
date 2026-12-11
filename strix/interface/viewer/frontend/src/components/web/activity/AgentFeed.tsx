@@ -111,6 +111,23 @@ export function AgentFeed({
 
   const groupOpenByDefault = level === "detailed";
 
+  // Entries that arrive while the feed is open slide in; what was there when
+  // it first filled (or when the agent changed) just shows.
+  const known = useRef<{ agent: string | null | undefined; ids: Set<string> } | null>(null);
+  if (known.current === null || known.current.agent !== agentId) {
+    known.current = shown.length > 0 ? { agent: agentId, ids: new Set(shown.map((i) => i.id)) } : null;
+  }
+  // Arrivals keep the class, so a re-render mid-animation does not cut it off.
+  const arrived = useRef(new Set<string>());
+  const entryClass = (id: string) => {
+    const k = known.current;
+    if (k && !k.ids.has(id)) {
+      k.ids.add(id);
+      arrived.current.add(id);
+    }
+    return arrived.current.has(id) ? "animate-entry-in" : undefined;
+  };
+
   return (
     <div className="relative min-h-0 flex-1">
       <div ref={scroller} onScroll={onScroll} className="absolute inset-0 overflow-y-auto overscroll-contain">
@@ -135,7 +152,13 @@ export function AgentFeed({
           {shown.map((item) => (
             // Off-screen entries skip layout and paint; the size hint is
             // replaced by the real one once an entry has been shown.
-            <div key={item.id} className="[contain-intrinsic-size:auto_40px] [content-visibility:auto]">
+            <div
+              key={item.id}
+              className={cn(
+                "[contain-intrinsic-size:auto_40px] [content-visibility:auto]",
+                entryClass(item.id)
+              )}
+            >
               <FeedEntry
                 item={item}
                 index={index}
@@ -164,7 +187,7 @@ export function AgentFeed({
             toBottom(true);
           }}
           aria-label="Scroll to the newest activity"
-          className="absolute bottom-3 left-1/2 flex h-8 w-8 -translate-x-1/2 items-center justify-center rounded-full border border-[#333] bg-[#111] text-[#ccc] shadow-lg shadow-black/60 hover:text-white"
+          className="animate-pop-in absolute bottom-3 left-1/2 flex h-8 w-8 -translate-x-1/2 items-center justify-center rounded-full border border-[#333] bg-[#111] text-[#ccc] shadow-lg shadow-black/60 hover:text-white"
         >
           <ArrowDown className="h-4 w-4" />
         </button>

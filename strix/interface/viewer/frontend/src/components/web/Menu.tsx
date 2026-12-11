@@ -72,7 +72,7 @@ export function Popover({
       role="menu"
       style={anchor ? { position: "fixed", top: pos?.top ?? -9999, left: pos?.left ?? -9999, width } : undefined}
       className={cn(
-        "z-50 rounded-lg border border-[#2a2a2a] bg-[#0d0d0d] py-1 shadow-xl shadow-black/60",
+        "animate-pop-in z-50 rounded-lg border border-[#2a2a2a] bg-[#0d0d0d] py-1 shadow-xl shadow-black/60",
         !anchor && "absolute right-0 top-full mt-1.5",
         className
       )}

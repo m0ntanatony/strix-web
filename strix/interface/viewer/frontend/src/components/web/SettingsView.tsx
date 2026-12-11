@@ -71,7 +71,7 @@ export default function SettingsView() {
           ))}
         </nav>
 
-        <section className="min-w-0 flex-1" aria-label={active.label}>
+        <section key={tab} className="animate-view-in min-w-0 flex-1" aria-label={active.label}>
           {tab === "general" ? (
             <GeneralSettings />
           ) : tab === "mcp" ? (

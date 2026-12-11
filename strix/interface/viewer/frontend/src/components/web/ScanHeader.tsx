@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from "react";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { CircleAlert, FlaskConical, Pencil } from "lucide-react";
 import { renameScan, type RunWebInfo } from "@/data/serverSource";
 import { cn } from "@/lib/utils";
@@ -137,7 +137,7 @@ function StateMark({
       {shown && (
         <span
           role="tooltip"
-          className="absolute left-0 top-6 z-50 block w-[26rem] max-w-[80vw] rounded-lg border border-[#2a2a2a] bg-[#0a0a0a] p-3 text-xs leading-relaxed shadow-2xl"
+          className="animate-pop-in absolute left-0 top-6 z-50 block w-[26rem] max-w-[80vw] rounded-lg border border-[#2a2a2a] bg-[#0a0a0a] p-3 text-xs leading-relaxed shadow-2xl"
         >
           <span className={cn("block font-medium", failed ? "text-red-300" : "text-amber-200")}>{notice.title}</span>
           {notice.detail && <span className="mt-1 block text-[#aaa]">{notice.detail}</span>}
@@ -239,7 +239,7 @@ function LabChip({
         {preparing && <span className="text-amber-300"> · starting</span>}
       </button>
       {open && (
-        <span className="absolute left-3 top-6 z-40 w-max max-w-[32rem] rounded-lg border border-[#2a2a2a] bg-[#0a0a0a] px-3 py-2 font-mono text-[11px] leading-5 text-[#999] shadow-2xl">
+        <span className="animate-pop-in absolute left-3 top-6 z-40 w-max max-w-[32rem] rounded-lg border border-[#2a2a2a] bg-[#0a0a0a] px-3 py-2 font-mono text-[11px] leading-5 text-[#999] shadow-2xl">
           {slots.map(([slot, sha]) => (
             <span key={slot} className="block">
               {slot} {sha.slice(0, 10)}
@@ -252,7 +252,10 @@ function LabChip({
   );
 }
 
-/** Compact segmented tabs, sized to sit beside the scan's actions. */
+/**
+ * Compact segmented tabs, sized to sit beside the scan's actions. The active
+ * highlight slides between tabs rather than jumping.
+ */
 export function ScanTabs<T extends string>({
   tabs,
   active,
@@ -262,8 +265,34 @@ export function ScanTabs<T extends string>({
   active: T;
   onSelect: (id: T) => void;
 }) {
+  const nav = useRef<HTMLElement>(null);
+  const [pill, setPill] = useState<{ left: number; width: number } | null>(null);
+  const shape = tabs.map((t) => `${t.id}:${t.count ?? ""}:${t.live ? 1 : 0}`).join("|");
+  useLayoutEffect(() => {
+    const el = nav.current?.querySelector<HTMLElement>('[aria-selected="true"]');
+    setPill(el ? { left: el.offsetLeft, width: el.offsetWidth } : null);
+  }, [active, shape]);
+  // The first placement appears in place; later moves slide.
+  const placed = useRef(false);
+  const animate = placed.current;
+  if (pill) placed.current = true;
+
   return (
-    <nav role="tablist" className="flex h-7 items-center gap-0.5 rounded-lg border border-[#262626] bg-[#0a0a0a] p-0.5">
+    <nav
+      ref={nav}
+      role="tablist"
+      className="relative flex h-7 items-center gap-0.5 rounded-lg border border-[#262626] bg-[#0a0a0a] p-0.5"
+    >
+      {pill && (
+        <span
+          aria-hidden="true"
+          className={cn(
+            "absolute inset-y-0.5 rounded-md bg-white/[0.1]",
+            animate && "transition-[left,width] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]"
+          )}
+          style={{ left: pill.left, width: pill.width }}
+        />
+      )}
       {tabs.map((t) => {
         const on = t.id === active;
         return (
@@ -273,11 +302,11 @@ export function ScanTabs<T extends string>({
             aria-selected={on}
             onClick={() => onSelect(t.id)}
             className={cn(
-              "flex h-full items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors",
-              on ? "bg-white/[0.1] text-white" : "text-[#888] hover:bg-white/[0.04] hover:text-[#ddd]"
+              "press relative flex h-full items-center gap-1.5 rounded-md px-2.5 text-xs font-medium",
+              on ? "text-white" : "text-[#888] hover:bg-white/[0.04] hover:text-[#ddd]"
             )}
           >
-            {t.live && <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" aria-label="live" />}
+            {t.live && <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" aria-label="live" />}
             {t.label}
             {t.count != null && t.count > 0 && (
               <span className={cn("text-[10.5px] tabular-nums", on ? "text-[#bbb]" : "text-[#666]")}>{t.count}</span>

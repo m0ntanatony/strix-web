@@ -271,7 +271,7 @@ export function ScanPromptComposer({
                 </button>
                 {menuOpen && (
                   <div
-                    className="absolute right-0 z-10 mt-1 max-h-72 min-w-[220px] overflow-y-auto rounded-lg border border-[#333] bg-[#0a0a0a] py-1 shadow-xl"
+                    className="animate-pop-in absolute right-0 z-10 mt-1 max-h-72 min-w-[220px] overflow-y-auto rounded-lg border border-[#333] bg-[#0a0a0a] py-1 shadow-xl"
                     role="listbox"
                   >
                     <TargetMenuItem

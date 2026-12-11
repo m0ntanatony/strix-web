@@ -91,7 +91,7 @@ function ToolRowView({
         />
       </button>
       {open && (
-        <div className="min-w-0 overflow-x-auto px-3 pb-3 pt-1">
+        <div className="animate-expand-in min-w-0 overflow-x-auto px-3 pb-3 pt-1">
           <ToolDetail event={event} />
         </div>
       )}

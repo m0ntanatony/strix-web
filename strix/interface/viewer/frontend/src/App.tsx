@@ -66,6 +66,7 @@ import { ProInlineCta } from "@/components/ProCta";
 import { useWebMode } from "@/lib/web-mode";
 import { ScanLogView } from "@/components/web/RunControls";
 import { ScanHeader, ScanTabs } from "@/components/web/ScanHeader";
+import "@/components/web/motion.css";
 import WebSidebar from "@/components/web/WebSidebar";
 import { ActivityView } from "@/components/web/activity/ActivityView";
 
@@ -695,6 +696,8 @@ export default function App() {
               </div>
               )}
 
+              {/* Web: each tab's content settles in (the header above stays put). */}
+              <div key={web ? `${view}:${selectedId ?? ""}` : "upstream"} className={web ? "animate-view-in" : "contents"}>
               {view === "log" && web && shownRunName ? (
                 <ScanLogView run={shownRunName} embedded />
               ) : web && (view === "activity" || view === "agents") ? (
@@ -759,6 +762,7 @@ export default function App() {
                   onChanged={() => setReloadKey((k) => k + 1)}
                 />
               )}
+              </div>
             </>
           ) : null}
           </div>
@@ -799,7 +803,7 @@ function RunSwitcher({
       </button>
       {open && (
         <div
-          className="absolute right-0 z-50 mt-2 max-h-96 w-96 overflow-y-auto rounded-xl py-1.5 shadow-2xl"
+          className="animate-pop-in absolute right-0 z-50 mt-2 max-h-96 w-96 overflow-y-auto rounded-xl py-1.5 shadow-2xl"
           style={{ border: "1px solid #3a3a3a", background: "#0a0a0a" }}
         >
           <div className="border-b border-[#222] px-3 py-2 text-[11px] font-semibold uppercase tracking-wide text-[#666]">

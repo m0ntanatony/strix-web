@@ -213,7 +213,7 @@ export default function IssuePage({
       )}
 
       <div className="grid grid-cols-1 gap-8 lg:grid-cols-[minmax(0,1fr)_268px]">
-        <div className="min-w-0 space-y-9">
+        <div className="animate-rise-children min-w-0 space-y-9">
           <div ref={titleRef}>
             <InlineTitle value={title} original={original.title as string | undefined} onSave={(t) => save({ title: t })} />
           </div>
@@ -436,7 +436,7 @@ function HeaderButton({
     <button
       onClick={onClick}
       className={cn(
-        "inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors",
+        "press inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border px-3 py-1.5 text-xs font-medium",
         active ? "border-white/40 bg-white/[0.08] text-white" : "border-[#333] text-[#ddd] hover:border-[#555] hover:text-white"
       )}
     >
@@ -880,7 +880,7 @@ function ActivitySection({
       </div>
       {notice && <p className={cn("mt-2 text-xs", notice.ok ? "text-emerald-400" : "text-amber-300")}>{notice.text}</p>}
 
-      <ol className="relative mt-6 space-y-5 before:absolute before:bottom-2 before:left-[13px] before:top-2 before:w-px before:bg-[#222]">
+      <ol className="animate-entries relative mt-6 space-y-5 before:absolute before:bottom-2 before:left-[13px] before:top-2 before:w-px before:bg-[#222]">
         {entries.map((entry) => (
           <TimelineEntry
             key={entry.id}
@@ -1178,7 +1178,10 @@ function PropertyPanel({
   const StatusIcon = STATUS_ICON[status]?.icon ?? CircleDot;
 
   return (
-    <aside className="space-y-6 lg:self-start lg:border-l lg:border-[#1c1c1c] lg:pl-6">
+    <aside
+      className="animate-rise-in space-y-6 lg:self-start lg:border-l lg:border-[#1c1c1c] lg:pl-6"
+      style={{ animationDelay: "120ms" }}
+    >
       <PanelGroup label="Details">
         <Row label="Issue ID">
           <span className="font-mono text-xs text-[#ccc]">

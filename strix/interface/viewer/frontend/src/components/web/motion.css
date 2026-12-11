@@ -1,0 +1,177 @@
+/* strix web: motion and pointer conventions. Owned by the web layer, so the
+   upstream index.css stays as upstream has it; loaded after it. */
+
+/* -- Pointer --------------------------------------------------------------
+   Tailwind v4 resets buttons to the default arrow: give everything that can be
+   clicked a pointer, and a "not allowed" cursor when it is disabled. In the base
+   layer, so any cursor-* or transition-* utility on an element still wins. */
+@layer base {
+  :where(
+      button,
+      [role="button"],
+      [role="tab"],
+      [role="menuitem"],
+      [role="option"],
+      summary,
+      select,
+      label[for],
+      a[href],
+      input[type="checkbox"],
+      input[type="radio"],
+      input[type="range"],
+      input[type="file"]
+    ):not(:disabled, [aria-disabled="true"]) {
+    cursor: pointer;
+  }
+  :where(button, [role="button"], [role="tab"], [role="menuitem"], select, input, textarea):disabled,
+  :where([aria-disabled="true"]) {
+    cursor: not-allowed;
+  }
+
+  /* Clickables ease their colours rather than snapping (a transition-* class still wins). */
+  :where(button, a, [role="tab"], [role="menuitem"], summary) {
+    transition:
+      color 150ms ease,
+      background-color 150ms ease,
+      border-color 150ms ease,
+      opacity 150ms ease,
+      box-shadow 150ms ease;
+  }
+}
+
+/* Pressed feedback, opt-in for compact controls (rows would visibly shrink). */
+.press {
+  transition:
+    color 150ms ease,
+    background-color 150ms ease,
+    border-color 150ms ease,
+    opacity 150ms ease,
+    scale 100ms ease;
+}
+.press:not(:disabled):active {
+  scale: 0.96;
+}
+
+/* -- Card cascade ---------------------------------------------------------
+   Upstream staggers only the first four cards; the rest appeared at once.
+   Continue the wave down the list (capped, so long lists do not crawl), and
+   hold the start state only during the delay: a transform left on afterwards
+   would trap position:fixed children. */
+.animate-card-in.animate-card-in {
+  opacity: 1;
+  animation-fill-mode: backwards;
+}
+.animate-card-in:nth-child(5) { animation-delay: 185ms; }
+.animate-card-in:nth-child(6) { animation-delay: 220ms; }
+.animate-card-in:nth-child(7) { animation-delay: 255ms; }
+.animate-card-in:nth-child(8) { animation-delay: 290ms; }
+.animate-card-in:nth-child(9) { animation-delay: 325ms; }
+.animate-card-in:nth-child(10) { animation-delay: 360ms; }
+.animate-card-in:nth-child(11) { animation-delay: 395ms; }
+.animate-card-in:nth-child(12) { animation-delay: 430ms; }
+.animate-card-in:nth-child(13) { animation-delay: 465ms; }
+.animate-card-in:nth-child(14) { animation-delay: 500ms; }
+.animate-card-in:nth-child(15) { animation-delay: 535ms; }
+.animate-card-in:nth-child(16) { animation-delay: 570ms; }
+.animate-card-in:nth-child(n + 17) { animation-delay: 600ms; }
+
+/* -- Entrances -------------------------------------------------------------
+   No fill-mode "forwards" anywhere below, for the same position:fixed reason. */
+
+/* Menus, popovers, tooltips: grow out of their anchor. */
+@keyframes web-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.97);
+  }
+}
+.animate-pop-in {
+  animation: web-pop-in 140ms cubic-bezier(0.16, 1, 0.3, 1);
+  transform-origin: top;
+}
+
+/* Switching a workspace tab or settings section: a quick settle, no blur
+   (the activity pane is large). */
+@keyframes web-view-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+.animate-view-in {
+  animation: web-view-in 180ms ease-out;
+}
+
+/* Sections of a page, staggered with an inline animation-delay. */
+@keyframes web-rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+.animate-rise-in {
+  animation: web-rise-in 320ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
+}
+
+/* The same, for every child of a column in turn. */
+.animate-rise-children > * {
+  animation: web-rise-in 320ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
+}
+.animate-rise-children > :nth-child(2) { animation-delay: 45ms; }
+.animate-rise-children > :nth-child(3) { animation-delay: 90ms; }
+.animate-rise-children > :nth-child(4) { animation-delay: 135ms; }
+.animate-rise-children > :nth-child(5) { animation-delay: 180ms; }
+.animate-rise-children > :nth-child(6) { animation-delay: 225ms; }
+.animate-rise-children > :nth-child(7) { animation-delay: 270ms; }
+.animate-rise-children > :nth-child(n + 8) { animation-delay: 300ms; }
+
+/* Something new arriving in a live list: feed entries, thread comments, scans. */
+@keyframes web-entry-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+.animate-entry-in {
+  animation: web-entry-in 260ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* Every item of a list as it arrives (existing items do not replay: React keeps them). */
+.animate-entries > * {
+  animation: web-entry-in 260ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* Expanded details (a tool call's input and output). */
+@keyframes web-expand-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+}
+.animate-expand-in {
+  animation: web-expand-in 160ms ease-out;
+}
+
+/* A side panel sliding in from the right. */
+@keyframes web-panel-in {
+  from {
+    opacity: 0;
+    transform: translateX(16px);
+  }
+}
+.animate-panel-in {
+  animation: web-panel-in 220ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* -- Reduced motion -------------------------------------------------------- */
+@media (prefers-reduced-motion: reduce) {
+  *:not(.animate-spin, .animate-pulse, .animate-ping),
+  *::before,
+  *::after {
+    animation-duration: 1ms !important;
+    animation-delay: 0ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 1ms !important;
+    scroll-behavior: auto !important;
+  }
+}

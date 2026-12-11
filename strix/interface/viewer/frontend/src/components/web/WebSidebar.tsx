@@ -212,7 +212,7 @@ export default function WebSidebar({
         <button
           onClick={onNewScan}
           className={cn(
-            "flex w-full items-center gap-2 rounded-lg border px-3 py-2 text-sm font-medium transition-colors",
+            "press flex w-full items-center gap-2 rounded-lg border px-3 py-2 text-sm font-medium",
             newScanActive
               ? "border-white/30 bg-white/[0.1] text-white"
               : "border-white/[0.12] text-[#ddd] hover:bg-white/[0.06]"
@@ -329,7 +329,7 @@ function Row({ item, active, actions }: { item: Item; active: boolean; actions: 
   return (
     <div
       className={cn(
-        "group relative flex w-full items-start gap-2.5 rounded-lg px-3 py-2 transition-colors",
+        "animate-entry-in group relative flex w-full items-start gap-2.5 rounded-lg px-3 py-2 transition-colors",
         active ? "bg-white/[0.1]" : "hover:bg-white/[0.05]"
       )}
     >
