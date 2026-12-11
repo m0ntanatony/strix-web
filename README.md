@@ -34,6 +34,9 @@
 
 </div>
 
+> [!NOTE]
+> **Web UI (this fork).** A permanent, password-protected web panel with a research lab for 0-days and 1-days in open-source projects. It installs with one command, `bash deploy/web/install.sh`. See [deploy/web/README.md](deploy/web/README.md).
+
 
 > [!TIP]
 > **New!** Strix integrates seamlessly with GitHub Actions and CI/CD pipelines. Automatically scan for vulnerabilities on every pull request and block insecure code before it reaches production - [Get started with no setup required](https://app.strix.ai?utm_source=github&utm_medium=readme&utm_content=tip_ci).

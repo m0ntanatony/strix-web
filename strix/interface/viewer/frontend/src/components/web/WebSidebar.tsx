@@ -31,6 +31,8 @@ import {
 import { runTitle } from "@/lib/target-utils";
 import { cn } from "@/lib/utils";
 import { MenuDivider, MenuItem, Popover } from "@/components/web/Menu";
+import { InlineText } from "@/components/ui/InlineText";
+import { ScanStatusIcon } from "@/components/web/ScanStatusIcon";
 
 /**
  * Web UI left rail, laid out like a chat app: "New scan" on top, every scan as
@@ -125,14 +127,6 @@ function fromPending(job: PendingJob): Item {
     resumable: false,
   };
 }
-
-const DOT: Record<Item["state"], string> = {
-  running: "bg-emerald-400 animate-pulse",
-  starting: "bg-amber-300 animate-pulse",
-  failed: "bg-red-500",
-  stopped: "bg-amber-500/70",
-  done: "bg-[#555]",
-};
 
 export default function WebSidebar({
   runs,
@@ -312,13 +306,14 @@ function Row({ item, active, actions }: { item: Item; active: boolean; actions: 
   const ago = timeAgo(item.when);
   const sev = item.counts;
   const [menu, setMenu] = useState(false);
-  const [draft, setDraft] = useState<string | null>(null);
+  const [renaming, setRenaming] = useState(false);
   const anchor = useRef<HTMLButtonElement>(null);
 
-  const rename = async () => {
-    const title = (draft ?? "").trim();
-    setDraft(null);
-    if (title && title !== item.title) await actions.run(() => renameScan(item.name, title));
+  const rename = async (title: string) => {
+    const result = await renameScan(item.name, title);
+    if (!result.ok) return readable(result.error);
+    void actions.run(async () => result);
+    return true;
   };
 
   const choose = (fn: () => void) => () => {
@@ -333,55 +328,61 @@ function Row({ item, active, actions }: { item: Item; active: boolean; actions: 
         active ? "bg-white/[0.1]" : "hover:bg-white/[0.05]"
       )}
     >
-      <span className={cn("mt-1.5 h-2 w-2 flex-shrink-0 rounded-full", DOT[item.state])} />
-      {draft != null ? (
-        <input
-          autoFocus
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          onBlur={() => void rename()}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") void rename();
-            if (e.key === "Escape") setDraft(null);
-          }}
-          aria-label="Scan title"
-          className="min-w-0 flex-1 rounded border border-white/25 bg-black px-1.5 py-0.5 text-[13px] text-white outline-none"
-        />
-      ) : (
-        <button onClick={() => actions.open(item.name)} className="min-w-0 flex-1 text-left">
-          <span className="flex items-baseline gap-2">
-            <span className={cn("flex-1 truncate text-[13px] font-medium", active ? "text-white" : "text-[#ddd]")}>
-              {item.title}
+      <ScanStatusIcon state={item.state} className="mt-[3px]" />
+      <div
+        role="button"
+        tabIndex={renaming ? -1 : 0}
+        onClick={() => !renaming && actions.open(item.name)}
+        onKeyDown={(e) => {
+          if (!renaming && (e.key === "Enter" || e.key === " ")) {
+            e.preventDefault();
+            actions.open(item.name);
+          }
+        }}
+        className="min-w-0 flex-1 cursor-pointer text-left outline-none"
+      >
+        <span className="flex items-baseline gap-2">
+          <span className="min-w-0 flex-1">
+            <InlineText
+              value={item.title}
+              onSave={rename}
+              ariaLabel="Scan title"
+              editing={renaming}
+              onEditingChange={setRenaming}
+              activateOnClick={false}
+              truncate
+              title={item.title}
+              className={cn("text-[13px] font-medium leading-5", active ? "text-white" : "text-[#ddd]")}
+            />
+          </span>
+          {ago && (
+            <span
+              className={cn(
+                "flex-shrink-0 text-[11px] text-[#555] group-hover:invisible",
+                (menu || active || renaming) && "invisible",
+                "[@media(hover:none)]:invisible"
+              )}
+            >
+              {ago}
             </span>
-            {ago && (
-              <span
-                className={cn(
-                  "flex-shrink-0 text-[11px] text-[#555] group-hover:invisible",
-                  (menu || active) && "invisible",
-                  "[@media(hover:none)]:invisible"
-                )}
-              >
-                {ago}
-              </span>
-            )}
-          </span>
-          <span className="mt-0.5 flex items-center gap-2">
-            {item.lab && (
-              <span className="flex-shrink-0 rounded bg-emerald-500/10 px-1 text-[10px] text-emerald-300">{item.lab}</span>
-            )}
-            <span className="flex-1 truncate text-[11px] capitalize text-[#666]">{item.subtitle}</span>
-            {sev && (
-              <span className="flex flex-shrink-0 items-center gap-1.5 text-[10px] tabular-nums">
-                {sev.critical > 0 && <span className="text-red-500">{sev.critical}C</span>}
-                {sev.high > 0 && <span className="text-orange-500">{sev.high}H</span>}
-                {sev.medium > 0 && <span className="text-yellow-500">{sev.medium}M</span>}
-                {sev.low > 0 && <span className="text-blue-400">{sev.low}L</span>}
-              </span>
-            )}
-          </span>
-        </button>
-      )}
-      {draft == null && (
+          )}
+        </span>
+        <span className="mt-0.5 flex items-center gap-2">
+          {item.lab && (
+            <span className="flex-shrink-0 rounded bg-emerald-500/10 px-1 text-[10px] text-emerald-300">{item.lab}</span>
+          )}
+          <span className="flex-1 truncate text-[11px] capitalize text-[#666]">{item.subtitle}</span>
+          {sev && (
+            <span className="flex flex-shrink-0 items-center gap-1.5 text-[10px] tabular-nums">
+              {sev.critical > 0 && <span className="text-red-500">{sev.critical}C</span>}
+              {sev.high > 0 && <span className="text-orange-500">{sev.high}H</span>}
+              {sev.medium > 0 && <span className="text-yellow-500">{sev.medium}M</span>}
+              {sev.low > 0 && <span className="text-blue-400">{sev.low}L</span>}
+            </span>
+          )}
+        </span>
+      </div>
+      {!renaming && (
         <button
           ref={anchor}
           onClick={() => setMenu(!menu)}
@@ -400,7 +401,7 @@ function Row({ item, active, actions }: { item: Item; active: boolean; actions: 
       {menu && (
         <Popover anchor={anchor} onClose={() => setMenu(false)} width={210}>
           <MenuItem icon={ScrollText} label="Process log" onClick={choose(() => actions.openLog(item.name))} />
-          <MenuItem icon={Pencil} label="Rename" onClick={choose(() => setDraft(item.title))} />
+          <MenuItem icon={Pencil} label="Rename" onClick={choose(() => setRenaming(true))} />
           <MenuItem
             icon={Copy}
             label="Copy run name"

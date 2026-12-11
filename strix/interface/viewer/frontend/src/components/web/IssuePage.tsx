@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
@@ -55,6 +55,7 @@ import { CodeDiffBlock } from "@/components/vulnerability/CodeDiffBlock";
 import { PocBlock } from "@/components/vulnerability/PocBlock";
 import { RiskAssessment } from "@/components/vulnerability/IssueSidebar";
 import { MenuDivider, MenuItem, Popover } from "@/components/web/Menu";
+import { InlineText } from "@/components/ui/InlineText";
 
 type Activity = NonNullable<Vulnerability["web"]>["activity"][number];
 type TextField = "description" | "impact" | "technical_analysis" | "remediation_steps";
@@ -511,56 +512,17 @@ function InlineTitle({
   original?: string;
   onSave: (title: string) => Promise<boolean>;
 }) {
-  const [draft, setDraft] = useState<string | null>(null);
-  const ref = useRef<HTMLTextAreaElement>(null);
-
-  useEffect(() => {
-    const el = ref.current;
-    if (el) {
-      el.style.height = "auto";
-      el.style.height = `${el.scrollHeight}px`;
-    }
-  }, [draft]);
-
-  const commit = async () => {
-    if (draft == null) return;
-    const next = draft.replace(/\s+/g, " ").trim();
-    setDraft(null);
-    if (next && next !== value) await onSave(next);
-  };
-
   return (
     <div className="space-y-1.5">
-      {draft == null ? (
-        <h1
-          tabIndex={0}
-          title="Click to edit"
-          onClick={() => setDraft(value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") setDraft(value);
-          }}
-          className="-mx-2 cursor-text rounded-lg px-2 py-1 text-2xl font-semibold leading-snug text-white transition-colors hover:bg-white/[0.04]"
-        >
-          <Linkified text={value} />
-        </h1>
-      ) : (
-        <textarea
-          ref={ref}
-          autoFocus
-          rows={1}
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          onBlur={() => void commit()}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              e.preventDefault();
-              void commit();
-            }
-            if (e.key === "Escape") setDraft(null);
-          }}
-          className="-mx-2 block w-[calc(100%+1rem)] resize-none overflow-hidden rounded-lg border border-[#444] bg-black px-2 py-1 text-2xl font-semibold leading-snug text-white outline-none"
-        />
-      )}
+      <InlineText
+        as="h1"
+        multiline
+        value={value}
+        onSave={onSave}
+        ariaLabel="Issue title"
+        render={(v) => <Linkified text={v} />}
+        className="py-1 text-2xl font-semibold leading-snug text-white"
+      />
       {original != null && original !== value && (
         <p className="text-xs text-[#666]">
           Renamed. The scan called it &ldquo;{original}&rdquo;.{" "}
@@ -627,7 +589,25 @@ function EditableSection({
   const [draft, setDraft] = useState<string | null>(null);
   const [preview, setPreview] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  // The editor opens as tall as the text it replaces, so the page doesn't jump.
+  const shownRef = useRef<HTMLDivElement>(null);
+  const [startHeight, setStartHeight] = useState<number | null>(null);
+  const editor = useRef<HTMLTextAreaElement>(null);
+  // Grows with the text, never below the text it replaced.
+  useLayoutEffect(() => {
+    const el = editor.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.max(el.scrollHeight + 2, (startHeight ?? 104) + 18)}px`;
+  }, [draft, preview, startHeight]);
   const edited = original !== undefined && (original ?? "") !== value;
+  const startEditing = (text: string) => {
+    setStartHeight(shownRef.current?.offsetHeight ?? null);
+    setPreview(false);
+    setError(null);
+    setDraft(text);
+  };
 
   const commit = async () => {
     if (draft == null) return;
@@ -641,6 +621,7 @@ function EditableSection({
     const ok = await onSave({ [field]: next });
     setBusy(false);
     if (ok) setDraft(null);
+    else setError("Not saved. Your text is still here.");
   };
 
   const smallButton = "text-xs text-[#777] transition-colors hover:text-white";
@@ -650,7 +631,22 @@ function EditableSection({
       <SectionHeading
         label={label}
         right={
-          draft == null && (
+          draft != null ? (
+            <span className="flex items-center gap-3 text-xs">
+              {(["Write", "Preview"] as const).map((tab) => (
+                <button
+                  key={tab}
+                  onClick={() => setPreview(tab === "Preview")}
+                  className={cn(
+                    "transition-colors",
+                    (tab === "Preview") === preview ? "text-white" : "text-[#666] hover:text-white"
+                  )}
+                >
+                  {tab}
+                </button>
+              ))}
+            </span>
+          ) : (
             <>
               {edited && (
                 <span className="text-[11px] text-[#666]">
@@ -669,7 +665,7 @@ function EditableSection({
                 </span>
               )}
               <button
-                onClick={() => setDraft(value)}
+                onClick={() => startEditing(value)}
                 className={cn(smallButton, "inline-flex items-center gap-1 opacity-0 focus:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100")}
               >
                 <PenLine className="h-3 w-3" aria-hidden="true" /> Edit
@@ -680,22 +676,11 @@ function EditableSection({
       />
       {draft != null ? (
         <div className="space-y-2">
-          <div className="flex gap-4 text-xs">
-            {(["Write", "Preview"] as const).map((tab) => (
-              <button
-                key={tab}
-                onClick={() => setPreview(tab === "Preview")}
-                className={cn("pb-1", (tab === "Preview") === preview ? "border-b border-white text-white" : "text-[#777] hover:text-white")}
-              >
-                {tab}
-              </button>
-            ))}
-            <span className="ml-auto text-[#555]">Markdown · Ctrl+Enter saves · Esc cancels</span>
-          </div>
           {preview ? (
-            <div className="min-h-[120px] rounded-lg border border-[#2a2a2a] px-3 py-2">{md(draft || "_Nothing yet._")}</div>
+            <div style={{ minHeight: startHeight ?? undefined }}>{md(draft || "_Nothing yet._")}</div>
           ) : (
             <textarea
+              ref={editor}
               autoFocus
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
@@ -703,11 +688,10 @@ function EditableSection({
                 if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void commit();
                 if (e.key === "Escape") setDraft(null);
               }}
-              rows={Math.min(24, Math.max(6, draft.split("\n").length + 1))}
-              className="w-full resize-y rounded-lg border border-[#333] bg-black px-3 py-2 font-mono text-[13px] leading-relaxed text-white outline-none focus:border-[#666]"
+              className="-mx-3 -mt-2 block w-[calc(100%+1.5rem)] resize-none overflow-hidden rounded-lg border border-white/20 bg-black/40 px-3 py-2 font-mono text-[13px] leading-[1.7] text-[#ddd] outline-none transition-colors focus:border-white/35"
             />
           )}
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 pt-1">
             <button
               onClick={() => void commit()}
               disabled={busy || (required && !draft.trim())}
@@ -719,12 +703,19 @@ function EditableSection({
             <button onClick={() => setDraft(null)} className="rounded-lg px-3 py-1.5 text-xs text-[#999] hover:text-white">
               Cancel
             </button>
+            {error ? (
+              <span className="text-xs text-red-400">{error}</span>
+            ) : (
+              <span className="ml-auto text-[11px] text-[#555]">Markdown · Ctrl+Enter saves · Esc cancels</span>
+            )}
           </div>
         </div>
       ) : value.trim() ? (
-        <div onDoubleClick={() => setDraft(value)}>{md(value)}</div>
+        <div ref={shownRef} onDoubleClick={() => startEditing(value)}>
+          {md(value)}
+        </div>
       ) : (
-        <button onClick={() => setDraft("")} className="text-sm text-[#555] transition-colors hover:text-[#aaa]">
+        <button onClick={() => startEditing("")} className="text-sm text-[#555] transition-colors hover:text-[#aaa]">
           {placeholder ?? "Nothing here. Click to add."}
         </button>
       )}
@@ -1453,7 +1444,7 @@ function TagEditor({ tags, onChange }: { tags: string[]; onChange: (tags: string
       {draft == null ? (
         <button
           onClick={() => setDraft("")}
-          className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-[#777] transition-colors hover:bg-white/[0.05] hover:text-white"
+          className="inline-flex w-28 items-center gap-1 rounded-md border border-transparent px-1.5 py-0.5 text-[11px] leading-4 text-[#777] transition-colors hover:bg-white/[0.05] hover:text-white"
         >
           <Plus className="h-3 w-3" /> Add tag
         </button>
@@ -1471,7 +1462,7 @@ function TagEditor({ tags, onChange }: { tags: string[]; onChange: (tags: string
             if (e.key === "Escape") setDraft(null);
           }}
           placeholder="ssrf, verified…"
-          className="w-28 rounded-md border border-[#444] bg-black px-1.5 py-0.5 text-[11px] text-white outline-none"
+          className="w-28 rounded-md border border-white/25 bg-black/40 px-1.5 py-0.5 text-[11px] leading-4 text-white outline-none"
         />
       )}
     </div>

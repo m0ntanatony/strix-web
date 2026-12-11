@@ -1,0 +1,126 @@
+# Strix web UI: install and setup
+
+A permanent web panel for Strix: launch and steer scans, triage findings, and
+run the research lab (0-days and 1-days in open-source projects). It runs as one
+Docker container next to the scan sandboxes.
+
+## Quick start
+
+```bash
+git clone <this repository> strix-web && cd strix-web
+bash deploy/web/install.sh
+```
+
+The script checks Docker, writes `deploy/web/.env` with a random password and
+the data folder `~/strix-web-data`, builds the image, starts the container and
+waits until it answers. It then prints the address, user and password.
+
+Then sign in, go to **Settings → General** and set the model and its API key.
+Start with **New scan**, or open the **Research lab**.
+
+To choose the first-run settings, put them in front of the command:
+
+```bash
+STRIX_DATA_DIR=/opt/strix-web/data STRIX_WEB_PORT=8420 bash deploy/web/install.sh
+```
+
+Running `install.sh` again keeps `.env` and only rebuilds and restarts.
+
+## Requirements
+
+- **Linux:** Docker Engine 24 or later with the Compose plugin (`docker compose version`).
+- **macOS:** Docker Desktop.
+  - The container uses host networking, so turn that on in Docker Desktop's
+    settings (version 4.34 or later).
+  - Apple Silicon works for scans and Linux lab apps.
+  - It can't run Windows lab targets.
+- **Disk:**
+  - About 10 GB for the images.
+  - Room for lab clones and deployments: the lab refuses to clone or deploy
+    below `STRIX_LAB_MIN_FREE_GB`, 5 GB by default.
+- **Model:** an API key for a supported model, or a local OpenAI-compatible
+  endpoint.
+
+## Reaching it from another machine
+
+By default the panel listens on `127.0.0.1` only. Use one of these:
+
+- **SSH tunnel** (simplest):
+  1. On your machine, run `ssh -L 8420:127.0.0.1:8420 user@server`.
+  2. Open <http://127.0.0.1:8420>.
+- **Reverse proxy with TLS:** run the proxy on the same server and set these in
+  `.env`, then run `install.sh` again:
+
+  ```
+  STRIX_WEB_SECURE_COOKIES=1
+  STRIX_WEB_TRUST_PROXY=1
+  ```
+
+  A Caddy example:
+
+  ```
+  strix.example.com {
+      reverse_proxy 127.0.0.1:8420
+  }
+  ```
+
+- **`STRIX_WEB_HOST=0.0.0.0`:** listens on every interface. Only behind a
+  firewall you control: the panel can start scans against any target.
+
+## Configuration
+
+Everything is in `deploy/web/.env`. Every option is listed, with comments, in
+[`.env.example`](.env.example).
+
+| Setting | What it does |
+| --- | --- |
+| `STRIX_DATA_DIR` | Runs, logs, settings, lab clones. Mounted at the same path inside the container. Back this folder up. |
+| `STRIX_WEB_PASSWORD` / `STRIX_WEB_PASSWORD_HASH` | The login. Generate a hash with `docker run --rm -i strix-web strix web --hash-password`. |
+| `STRIX_LLM`, `LLM_API_KEY` | Optional. They override what you save in **Settings → General**. |
+| `STRIX_LAB_*` | Lab limits: free-disk minimum, per-container memory and CPU, how long an app gets to start. |
+
+**Settings, MCP servers and skills:** what you save in the UI (Settings →
+General, MCP servers, Skills) is kept in the data folder, so it survives
+rebuilds.
+
+## Updating
+
+- **From the UI:** go to Settings → Version → **Update now**. It pulls the
+  newest commit into this checkout and rebuilds the container. If the
+  repository is private, save a GitHub token on that page first.
+- **By hand:** run `git pull`, then `bash deploy/web/install.sh`.
+
+## Research lab
+
+- **Projects:** Lab → **Add a project** takes a git URL. The lab clones it and
+  runs the versions you pick on a private Docker network that only the scan's
+  sandbox joins.
+- **Lab hosts:** to run apps on another Linux machine with Docker, open Lab →
+  **Lab hosts** → **Add a host**.
+  1. Run the commands shown there on the machine. They create a `strixlab`
+     user in the `docker` group and install two keys: the lab's key, and a
+     tunnel-only key for its relays.
+  2. Confirm the host key fingerprints.
+  3. In a project's Setup, pick the host under **Run on**.
+
+  Scans keep running here and reach the app at the same private URL.
+
+## Troubleshooting
+
+- **Panel logs:** `docker logs -f strix-web`.
+- **Why each scan stopped:** `sh deploy/web/why-stopped.sh "$STRIX_DATA_DIR"`.
+- **A scan's own output:** open the scan, then **Log**.
+- **Lab deployments:** open the project, then **Setup → Deployments → Log**.
+  Failed deployments show the app's logs there.
+- **Containers left behind by an interrupted scan:**
+  `docker ps -a --filter label=strix-run-id`.
+
+## Uninstall
+
+```bash
+docker compose -f deploy/web/docker-compose.yml down
+docker image rm strix-web:latest
+```
+
+The data folder (`STRIX_DATA_DIR`) is left alone. Delete it yourself if you
+no longer need the runs.

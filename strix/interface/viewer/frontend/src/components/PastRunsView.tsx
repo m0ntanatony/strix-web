@@ -4,6 +4,7 @@ import type { RunListEntry, RunsPayload, RunSeverityCounts } from "@/data/server
 import { runTitle } from "@/lib/target-utils";
 import { trackCta } from "@/lib/cta";
 import EmailVerifyInline from "@/components/EmailVerifyInline";
+import { ScanStatusIcon, scanState } from "@/components/web/ScanStatusIcon";
 
 /**
  * "Past runs" panel. Unverified users see a tease with the run count and a
@@ -183,6 +184,7 @@ export default function PastRunsView({
           >
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-2">
+                <ScanStatusIcon state={scanState({ active: run.active, finished: run.finished, status: run.status })} />
                 <span className="truncate text-sm font-medium text-white">{title}</span>
                 {active && (
                   <span className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-emerald-400" style={{ border: "1px solid rgba(16,185,129,0.3)" }}>
@@ -191,7 +193,6 @@ export default function PastRunsView({
                 )}
                 {run.active && (
                   <span className="inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-emerald-300" style={{ border: "1px solid rgba(16,185,129,0.3)" }}>
-                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
                     Running
                   </span>
                 )}

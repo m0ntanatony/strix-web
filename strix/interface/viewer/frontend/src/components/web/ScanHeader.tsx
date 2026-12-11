@@ -3,6 +3,8 @@ import { CircleAlert, FlaskConical, Pencil } from "lucide-react";
 import { renameScan, type RunWebInfo } from "@/data/serverSource";
 import { cn } from "@/lib/utils";
 import { RunActions } from "@/components/web/RunControls";
+import { InlineText } from "@/components/ui/InlineText";
+import { ScanStatusIcon, scanState, type ScanState } from "@/components/web/ScanStatusIcon";
 
 const LAB_KIND: Record<string, string> = {
   one_day: "1-day hunt",
@@ -12,12 +14,8 @@ const LAB_KIND: Record<string, string> = {
 };
 
 /** Dot colour for the scan's state, the first thing the eye lands on. */
-function stateDot(info: RunWebInfo | null, finished: boolean, status: string | null): string {
-  if (info?.active && !finished) return "bg-emerald-400 animate-pulse";
-  const s = (info?.status ?? status ?? "").toLowerCase();
-  if (s === "failed" || s === "error") return "bg-red-400";
-  if (s === "interrupted" || s === "stopped" || info?.stale) return "bg-amber-400";
-  return "bg-[#555]";
+function stateOf(info: RunWebInfo | null, finished: boolean, status: string | null): ScanState {
+  return scanState({ active: info?.active, finished, status: info?.status ?? status, stale: info?.stale });
 }
 
 /**
@@ -112,8 +110,8 @@ function StateMark({
   const [pinned, setPinned] = useState(false);
   if (!notice) {
     return (
-      <span className="flex h-4 w-4 flex-shrink-0 items-center justify-center" aria-hidden="true">
-        <span className={cn("h-2 w-2 rounded-full", stateDot(info, finished, status))} />
+      <span className="flex h-4 w-4 flex-shrink-0 items-center justify-center">
+        <ScanStatusIcon state={stateOf(info, finished, status)} className="h-4 w-4" />
       </span>
     );
   }
@@ -155,65 +153,29 @@ function StateMark({
 }
 
 function EditableTitle({ run, title, onChanged }: { run: string; title: string; onChanged: () => void }) {
-  const [editing, setEditing] = useState(false);
-  const [value, setValue] = useState(title);
-  const [error, setError] = useState<string | null>(null);
-  const saving = useRef(false);
-
-  const save = async () => {
-    if (saving.current) return;
-    const next = value.trim();
-    if (!next || next === title) {
-      setEditing(false);
-      return;
-    }
-    saving.current = true;
-    const result = await renameScan(run, next);
-    saving.current = false;
-    if (!result.ok) {
-      setError(result.error ?? "Not renamed.");
-      return;
-    }
-    setError(null);
-    setEditing(false);
-    onChanged();
-  };
-
-  if (editing) {
-    return (
-      <span className="flex min-w-0 flex-1 items-center gap-2">
-        <input
-          autoFocus
-          aria-label="Scan title"
-          value={value}
-          onChange={(e) => setValue(e.target.value)}
-          onBlur={() => void save()}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") void save();
-            if (e.key === "Escape") {
-              setValue(title);
-              setError(null);
-              setEditing(false);
-            }
-          }}
-          className="min-w-0 flex-1 rounded-md border border-[#444] bg-black px-2 py-0.5 text-lg font-semibold text-white outline-none focus:border-[#777]"
-        />
-        {error && <span className="flex-shrink-0 text-xs text-red-400">{error}</span>}
-      </span>
-    );
-  }
   return (
-    <button
-      onClick={() => {
-        setValue(title);
-        setEditing(true);
-      }}
-      title="Rename"
-      className="group flex min-w-0 items-center gap-2 rounded-md text-left"
-    >
-      <h1 className="truncate text-lg font-semibold leading-7 text-white">{title}</h1>
-      <Pencil className="h-3.5 w-3.5 flex-shrink-0 text-[#555] opacity-0 transition-opacity group-hover:opacity-100" aria-hidden="true" />
-    </button>
+    <span className="group flex min-w-0 items-center gap-1">
+      <span className="min-w-0 flex-1">
+        <InlineText
+          as="h1"
+          value={title}
+          ariaLabel="Scan title"
+          truncate
+          title="Rename"
+          className="text-lg font-semibold leading-7 text-white"
+          onSave={async (next) => {
+            const result = await renameScan(run, next);
+            if (!result.ok) return result.error ?? "Not renamed.";
+            onChanged();
+            return true;
+          }}
+        />
+      </span>
+      <Pencil
+        className="h-3.5 w-3.5 flex-shrink-0 text-[#555] opacity-0 transition-opacity group-hover:opacity-100"
+        aria-hidden="true"
+      />
+    </span>
   );
 }
 
