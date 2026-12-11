@@ -3,6 +3,7 @@ import { AlertTriangle, ChevronRight, Eye, FlaskConical, GitBranch, HardDrive, L
 import { createLabProject, fetchLab, type LabDisk, type LabProjectSummary } from "@/data/serverSource";
 import { inputClass } from "@/components/web/LaunchScanView";
 import { cn } from "@/lib/utils";
+import { useUrlParam } from "@/lib/urlState";
 import LabProjectView from "./LabProject";
 
 /**
@@ -17,16 +18,17 @@ export default function LabView({
   onOpenRun: (run: string) => void;
   onLaunched: (run: string) => void;
 }) {
-  const [selected, setSelected] = useState<string | null>(null);
+  // In the address bar, so a reload stays on the project.
+  const [selected, setSelected] = useUrlParam<string>("project", "");
 
   if (selected) {
     return (
       <LabProjectView
         id={selected}
-        onBack={() => setSelected(null)}
+        onBack={() => setSelected("")}
         onOpenRun={onOpenRun}
         onLaunched={onLaunched}
-        onDeleted={() => setSelected(null)}
+        onDeleted={() => setSelected("")}
       />
     );
   }

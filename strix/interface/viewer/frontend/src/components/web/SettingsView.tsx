@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { useUrlParam } from "@/lib/urlState";
 import {
   ArrowUpCircle,
   Check,
@@ -32,6 +33,8 @@ function toText(value: unknown): string {
  */
 type SettingsTab = "general" | "mcp" | "skills" | "version";
 
+const TAB_IDS: readonly SettingsTab[] = ["general", "mcp", "skills", "version"];
+
 const TABS: { id: SettingsTab; label: string; hint: string; icon: typeof Plug }[] = [
   { id: "general", label: "General", hint: "Model, keys, limits", icon: SlidersHorizontal },
   { id: "mcp", label: "MCP servers", hint: "Extra agent tools", icon: Plug },
@@ -40,7 +43,7 @@ const TABS: { id: SettingsTab; label: string; hint: string; icon: typeof Plug }[
 ];
 
 export default function SettingsView() {
-  const [tab, setTab] = useState<SettingsTab>("general");
+  const [tab, setTab] = useUrlParam<SettingsTab>("tab", "general", TAB_IDS);
   const active = TABS.find((t) => t.id === tab) ?? TABS[0];
   return (
     <div className="space-y-6">

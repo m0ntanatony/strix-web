@@ -97,27 +97,21 @@ export function isInterAgentDelivery(event: TranscriptEvent): boolean {
 }
 
 /**
- * The reconstructed SDK session records every incoming user-role item for an
- * agent: its initial input (the root's assembled brief, or a subagent's spawn /
- * inherited-context prompt), inter-agent deliveries, AND genuine human steering
- * messages sent live from the viewer or TUI. We only want the last group. Given
- * an agent's events in order, hide the first user message (its initial input)
- * and every inter-agent delivery; keep the rest, which are the human's live
- * instructions, rendered as "User" bubbles.
+ * User-role chat events of an agent that are not the human's live messages.
+ *
+ * The server already leaves out each agent's first session turn (its task) and
+ * the engine's internal turns. What remains to hide is the scan's opening
+ * instruction, replayed onto the root (``metadata.source: user_instruction``),
+ * and inter-agent deliveries. Everything else is a hint the operator sent,
+ * rendered as a bubble. (Hiding "the first user message" by position instead
+ * swallowed the first hint of every scan started without an instruction.)
  */
 export function hiddenUserEventIds(agentEventsInOrder: TranscriptEvent[]): Set<string> {
   const hidden = new Set<string>();
-  let sawInitialInput = false;
   for (const e of agentEventsInOrder) {
     if (!isUserChat(e)) continue;
-    if (isInterAgentDelivery(e)) {
-      hidden.add(e.id);
-      continue;
-    }
-    if (!sawInitialInput) {
-      sawInitialInput = true;
-      hidden.add(e.id);
-    }
+    const source = (e.data?.metadata as { source?: unknown } | undefined)?.source;
+    if (isInterAgentDelivery(e) || source === "user_instruction") hidden.add(e.id);
   }
   return hidden;
 }

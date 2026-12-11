@@ -28,6 +28,7 @@ import logging
 import mimetypes
 import threading
 import time
+from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
@@ -60,6 +61,26 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _TERMINAL = {"completed", "stopped", "failed", "interrupted"}
+
+
+def _started_after(job: dict[str, Any] | None, end_time: Any) -> bool:
+    """Whether the web job began after the run last ended, i.e. it resumed the run.
+
+    A job that started before the end is the same process winding down (it
+    can spend minutes removing its sandbox), not a new session.
+    """
+    if not job or not isinstance(end_time, str) or not isinstance(job.get("started_at"), str):
+        return False
+    try:
+        started = datetime.fromisoformat(str(job["started_at"]).replace("Z", "+00:00"))
+        ended = datetime.fromisoformat(end_time.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if started.tzinfo is None or ended.tzinfo is None:
+        return False
+    return started > ended
+
+
 _MAX_BODY_BYTES = 1024 * 1024
 _STEER_MESSAGE_MAX = 4000
 
@@ -136,6 +157,11 @@ class WebState:
             # A web-launched scan whose process is gone (crash, server or
             # container restart) never writes a terminal status: stop polling.
             finished, stale = True, True
+        if finished and active and _started_after(job, record.get("end_time")):
+            # Resumed (or being prepared to resume): run.json still holds the
+            # previous session's end until the engine starts and rewrites it,
+            # and a page told "finished" stops following the scan.
+            finished, status = False, "running"
         return {
             "active": active,
             "controllable": controllable and not finished,

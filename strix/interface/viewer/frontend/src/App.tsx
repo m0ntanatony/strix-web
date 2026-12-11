@@ -27,6 +27,7 @@ import { buildGraphAgents } from "@/components/live/AgentTranscript";
 import AgentDetailModal from "@/components/live/AgentDetailModal";
 import { ActionApprovalsProvider, ActionApprovalBanner } from "@/components/live/ActionApprovals";
 import { ScanPromptComposer } from "@/components/live/ScanPromptComposer";
+import { readParam, writeParams } from "@/lib/urlState";
 import { severityCounts, type ParsedRunSummary } from "@/lib/local-run-parser";
 import {
   fetchAll,
@@ -106,15 +107,36 @@ const SEVERITY_ORDER: VulnerabilitySeverity[] = ["critical", "high", "medium", "
 // add up; 1.5s is still live to read.
 const POLL_MS = 1500;
 
+/**
+ * Whether a run is done changing, so polling can stop. Finished is not enough:
+ * the engine writes it before its process exits (and cleanup can take
+ * minutes), and a page that stopped then would keep showing the scan as
+ * still running (a Stop button, no hint box) until reloaded.
+ */
+function settled(raw: Record<string, unknown>, finished: boolean): boolean {
+  const web = raw.web as { active?: unknown } | undefined;
+  return finished && web?.active !== true;
+}
+
+const VIEWS: ReadonlySet<string> = new Set<View>([
+  "overview", "issues", "agents", "activity", "history", "email", "feedback", "launch", "settings", "lab", "log",
+]);
+
+/** Where the web UI's address bar says to be, so a reload lands back there. */
+function viewFromUrl(): View | null {
+  const raw = readParam("view");
+  return raw && VIEWS.has(raw) ? (raw as View) : null;
+}
+
 export default function App() {
   const { web, username } = useWebMode();
-  const [activeRun, setActiveRun] = useState<string | null>(null);
+  const [activeRun, setActiveRun] = useState<string | null>(() => (web ? readParam("run") : null));
   // Bumped to restart run polling after a web action (resume) revives a run.
   const [reloadKey, setReloadKey] = useState(0);
   const [run, setRun] = useState<LoadedRun | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [view, setView] = useState<View>("overview");
+  const [selectedId, setSelectedId] = useState<string | null>(() => (web ? readParam("issue") : null));
+  const [view, setView] = useState<View>(() => (web ? viewFromUrl() : null) ?? "overview");
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [runs, setRuns] = useState<RunsPayload | null>(null);
   const [emailPurpose, setEmailPurpose] = useState<"report" | "verify">("report");
@@ -189,7 +211,7 @@ export default function App() {
       try {
         const { summary, raw, finished } = await fetchRunSummary(activeRun);
         if (cancelled) return;
-        if (finished && !finishedRef.current) {
+        if (settled(raw, finished) && !finishedRef.current) {
           finishedRef.current = true;
           const full = await fetchAll(activeRun);
           if (!cancelled) setRun(full);
@@ -227,7 +249,7 @@ export default function App() {
         if (cancelled) return;
         setRun(full);
         cursorRef.current = full.transcript.cursor ?? null;
-        if (full.finished) {
+        if (settled(full.raw, full.finished)) {
           finishedRef.current = true;
         } else {
           schedule();
@@ -286,11 +308,21 @@ export default function App() {
   // Per-run guard for the default view: land on Agents while a scan is live,
   // Overview once it finishes. Applied at most once per run and never once the
   // user has navigated manually (userSetView flips the guard).
-  const initialViewAppliedRef = useRef(false);
+  // The operator moved (rather than a default applying): the address bar
+  // change becomes a history entry.
+  const navigatedRef = useRef(false);
+  const activeRunRef = useRef(activeRun);
+  activeRunRef.current = activeRun;
+
+  // A view named in the address bar (a reload) is the operator's own choice.
+  const initialViewAppliedRef = useRef(web && viewFromUrl() !== null);
 
   // Reset the guard whenever the active run changes so the newly selected run
-  // gets its own default.
+  // gets its own default; not on mount, where the address bar may have one.
+  const guardRunRef = useRef(activeRun);
   useEffect(() => {
+    if (guardRunRef.current === activeRun) return;
+    guardRunRef.current = activeRun;
     initialViewAppliedRef.current = false;
   }, [activeRun]);
 
@@ -324,10 +356,12 @@ export default function App() {
   // default effect never yanks the user off the view they chose.
   const userSetView = useCallback((v: View) => {
     initialViewAppliedRef.current = true;
+    navigatedRef.current = true;
     setView(v);
   }, []);
 
   const selectRun = useCallback((name: string) => {
+    navigatedRef.current = true;
     setActiveRun(name);
     setSelectedId(null);
     setRun(null);
@@ -376,6 +410,7 @@ export default function App() {
       setRun(null);
       setError(null);
       initialViewAppliedRef.current = true;
+      navigatedRef.current = true;
       setView("log");
       void refreshRuns();
     },
@@ -400,6 +435,64 @@ export default function App() {
     void refreshRuns();
     setReloadKey((k) => k + 1);
   }, [refreshRuns]);
+
+  // Keep the address bar on the open scan, view and issue. Moving to another
+  // scan, view or issue is a history entry, so Back returns to it.
+  useEffect(() => {
+    if (!web) return;
+    const perRun = view === "log" || !STANDALONE_VIEWS.has(view);
+    const params: Record<string, string | null> = {
+      run: perRun ? activeRun : null,
+      view,
+      issue: view === "issues" ? selectedId : null,
+    };
+    // Sub-state of a view goes when the view does.
+    if (view !== "lab") Object.assign(params, { project: null, labtab: null });
+    if (view !== "settings") params.tab = null;
+    if (view !== "activity") Object.assign(params, { agents: null, agent: null });
+    // Only the operator's own moves are history entries; the view a run
+    // opens on by default just replaces the address.
+    const moved =
+      navigatedRef.current &&
+      readParam("view") !== null &&
+      (readParam("run") !== params.run || readParam("view") !== params.view || readParam("issue") !== params.issue);
+    navigatedRef.current = false;
+    writeParams(params, moved);
+  }, [web, activeRun, view, selectedId]);
+
+  // Back/Forward: go where the address bar now says.
+  useEffect(() => {
+    if (!web) return;
+    const onPop = () => {
+      const nextRun = readParam("run");
+      const nextView = viewFromUrl() ?? "activity";
+      initialViewAppliedRef.current = true;
+      guardRunRef.current = nextRun;
+      if (activeRunRef.current !== nextRun) {
+        setActiveRun(nextRun);
+        setRun(null);
+        setError(null);
+      }
+      setView(nextView);
+      setSelectedId(readParam("issue"));
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, [web]);
+
+  // The open scan is running again but this page last saw it finished, so it
+  // stopped following it: a resume from another tab, a follow-up, or a hint
+  // that restarted it. The run list (polled every few seconds) notices.
+  // Once per snapshot this page holds: the reload replaces it, and bumping
+  // again before it lands would cancel that reload.
+  const revivedRef = useRef<LoadedRun | null>(null);
+  useEffect(() => {
+    if (!web || !run?.finished || !shownRunName || revivedRef.current === run) return;
+    const entry = runs?.runs.find((r) => r.name === shownRunName);
+    if (!entry || entry.finished !== false) return;
+    revivedRef.current = run;
+    setReloadKey((k) => k + 1);
+  }, [web, run, runs, shownRunName]);
 
   // The open scan was deleted from the sidebar: show the newest one instead.
   const onScanGone = useCallback(() => {
@@ -707,6 +800,7 @@ export default function App() {
                   live={!!webInfo?.active && !run.finished}
                   steerable={!!webInfo?.controllable && !run.finished}
                   resumable={!webInfo?.active}
+                  onResumed={onRunChanged}
                   onOpenFinding={(title) => {
                     const match = run.vulnerabilities.find((v) => v.title === title);
                     setSelectedId(match?.id ?? null);
@@ -729,6 +823,7 @@ export default function App() {
                     run={run}
                     canSteer={web ? !!webInfo?.controllable : canSteer}
                     resumable={web && !webInfo?.active}
+                    onResumed={onRunChanged}
                   />
                 ) : (
                   <p className="text-sm text-[#888]">
@@ -757,7 +852,10 @@ export default function App() {
                 <FindingsList
                   vulnerabilities={run.vulnerabilities}
                   finished={run.finished}
-                  onSelect={(id) => setSelectedId(id)}
+                  onSelect={(id) => {
+                    navigatedRef.current = true;
+                    setSelectedId(id);
+                  }}
                   run={shownRunName}
                   onChanged={() => setReloadKey((k) => k + 1)}
                 />
@@ -1210,11 +1308,14 @@ function AgentsTab({
   run,
   canSteer,
   resumable,
+  onResumed,
 }: {
   run: LoadedRun;
   canSteer: boolean;
   /** Web UI: the scan is not running, so a message restarts it with that task. */
   resumable?: boolean;
+  /** A message restarted the scan: follow it live again. */
+  onResumed?: () => void;
 }) {
   const { web } = useWebMode();
   const { agents, events } = run.transcript;
@@ -1255,7 +1356,17 @@ function AgentsTab({
       </div>
 
       {/* Live steering: only in-process while the scan runs. Otherwise omitted. */}
-      {(steerable || offline) && <ScanPromptComposer agents={agents} offline={offline} />}
+      {(steerable || offline) && (
+        <ScanPromptComposer
+          agents={agents}
+          offline={offline}
+          runName={typeof run.raw.run_name === "string" ? run.raw.run_name : null}
+          events={events}
+          onSent={(delivery) => {
+            if (delivery === "resumed") onResumed?.();
+          }}
+        />
+      )}
 
       {/* Re-run always routes to Strix Cloud (local viewer only). */}
       {!web && (

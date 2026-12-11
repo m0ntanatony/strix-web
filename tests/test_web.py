@@ -340,6 +340,35 @@ def test_dead_web_job_is_reported_finished(web: tuple[Client, WebState]) -> None
     assert summary["status"] == "interrupted"
 
 
+def test_a_resumed_run_is_live_before_the_engine_rewrites_run_json(
+    web: tuple[Client, WebState],
+) -> None:
+    """Resume must not leave the page on "finished": it would stop polling."""
+    client, state = web
+    _make_run(state.data_dir, "again", status="interrupted")  # ended 2026-01-01T01:00Z
+    job = state.jobs.jobs_dir / "again.json"
+    # A lab resume is "preparing" while its app comes up; run.json is untouched.
+    job.write_text(json.dumps(
+        {"run_name": "again", "state": "preparing", "started_at": "2026-01-02T00:00:00+00:00"}
+    ))  # fmt: skip
+    client.login()
+    _, summary, _ = client.request("/api/run?run=again")
+    assert summary["finished"] is False
+    assert summary["status"] == "running"
+    assert summary["web"]["resumable"] is False
+    _, runs, _ = client.request("/api/runs")
+    entry = next(r for r in runs["runs"] if r["name"] == "again")
+    assert entry["finished"] is False and entry["active"] is True
+
+    # A process still winding down after it ended is not a new session.
+    job.write_text(json.dumps(
+        {"run_name": "again", "state": "preparing", "started_at": "2026-01-01T00:30:00+00:00"}
+    ))  # fmt: skip
+    _, summary, _ = client.request("/api/run?run=again")
+    assert summary["finished"] is True
+    assert summary["status"] == "interrupted"
+
+
 def test_launch_validation() -> None:
     with pytest.raises(LaunchError):
         LaunchRequest.from_payload({"targets": []})

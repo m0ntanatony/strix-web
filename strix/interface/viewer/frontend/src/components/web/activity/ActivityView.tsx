@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, Network } from "lucide-react";
+import { ChevronDown, ChevronRight, Loader2, Network } from "lucide-react";
 import type { LoadedRun } from "@/data/serverSource";
+import { settlePendingHints } from "@/data/pendingHints";
+import { readParam, writeParams } from "@/lib/urlState";
 import AgentGraph from "@/components/live/AgentGraph";
 import { buildGraphAgents } from "@/components/live/AgentTranscript";
 import { ScanPromptComposer } from "@/components/live/ScanPromptComposer";
@@ -37,6 +39,7 @@ export function ActivityView({
   steerable,
   resumable,
   onOpenFinding,
+  onResumed,
 }: {
   run: LoadedRun;
   runName: string | null;
@@ -47,8 +50,12 @@ export function ActivityView({
   /** Stopped, and a hint would start it back up. */
   resumable: boolean;
   onOpenFinding: (title: string) => void;
+  /** A hint started the stopped scan back up: follow it live again. */
+  onResumed?: () => void;
 }) {
   const { agents, events } = run.transcript;
+  // Hints the transcript now shows stop being drawn as waiting.
+  useEffect(() => settlePendingHints(runName, events), [runName, events]);
   const index = useMemo(() => buildAgentIndex(agents, events), [agents, events]);
   const graphAgents = useMemo(() => buildGraphAgents(agents, events), [agents, events]);
   const root = index.root;
@@ -58,11 +65,24 @@ export function ActivityView({
   const [graphHidden, setGraphHidden] = usePersisted("strix.activity.graphHidden", false);
   const [panelWidth, setPanelWidth] = usePersisted("strix.activity.panelWidth", 560);
   const [fullscreen, setFullscreen] = useState(false);
-  const [tabs, setTabs] = useState<string[]>([]);
-  const [active, setActive] = useState<string | null>(null);
-
-  // A different scan: start over.
+  // The open agent tabs live in the address bar, so a reload reopens them.
+  const [tabs, setTabs] = useState<string[]>(() =>
+    (readParam("agents") ?? "").split(",").filter((id) => index.byId.has(id) && id !== root?.id)
+  );
+  const [active, setActive] = useState<string | null>(() => {
+    const id = readParam("agent");
+    return id && tabs.includes(id) ? id : (tabs[tabs.length - 1] ?? null);
+  });
   useEffect(() => {
+    writeParams({ agents: tabs.length ? tabs.join(",") : null, agent: active });
+  }, [tabs, active]);
+
+  // A different scan: start over (not on mount, where the address bar may
+  // have reopened tabs).
+  const shownRun = useRef(runName);
+  useEffect(() => {
+    if (shownRun.current === runName) return;
+    shownRun.current = runName;
     setTabs([]);
     setActive(null);
     setFullscreen(false);
@@ -205,8 +225,18 @@ export function ActivityView({
             onOpenAgent={toggleAgent}
             onOpenFinding={onOpenFinding}
             live={live && isLive(root.status)}
+            run={runName}
             before={<RunHeader run={run} index={index} live={live} />}
           />
+          {live && !steerable && !resumable && (
+            // Between Resume (or launch) and the scan's control channel coming
+            // up: say why there is no hint box yet rather than show nothing.
+            <div className="flex-shrink-0 border-t border-[#161616] px-3 pb-3 pt-2">
+              <p className="mx-auto flex max-w-[56rem] items-center gap-2 rounded-xl border border-white/[0.06] px-4 py-3 text-sm text-[#777]">
+                <Loader2 className="h-4 w-4 animate-spin" /> The scan is starting; hints open once it is up.
+              </p>
+            </div>
+          )}
           {(steerable || resumable) && (
             <div className="flex-shrink-0 border-t border-[#161616] px-3 pb-3 pt-2">
               <ScanPromptComposer
@@ -214,6 +244,11 @@ export function ActivityView({
                 offline={!steerable && resumable}
                 targetAgentId={active}
                 hint
+                runName={runName}
+                events={events}
+                onSent={(delivery) => {
+                  if (delivery === "resumed") onResumed?.();
+                }}
                 className="mx-auto mt-0 max-w-[56rem] rounded-xl px-4 py-2.5"
               />
             </div>

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useUrlParam } from "@/lib/urlState";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -44,6 +45,7 @@ import { cn } from "@/lib/utils";
 import { Badge, DiskWarning } from "./LabView";
 
 type Tab = "setup" | "one_day" | "zero_day" | "watch" | "runs";
+const TAB_IDS: readonly Tab[] = ["setup", "one_day", "zero_day", "watch", "runs"];
 
 const TABS: { id: Tab; label: string; icon: typeof Bug }[] = [
   { id: "setup", label: "Setup", icon: Settings2 },
@@ -83,7 +85,7 @@ export default function LabProjectView({
   const [runs, setRuns] = useState<LabRun[]>([]);
   const [disk, setDisk] = useState<LabDisk | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [tab, setTab] = useState<Tab>("setup");
+  const [tab, setTab] = useUrlParam<Tab>("labtab", "setup", TAB_IDS);
   const [refs, setRefs] = useState<Refs | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);

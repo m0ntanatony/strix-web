@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowDown, ChevronRight, Flag, Loader2, MessageSquareQuote, ShieldAlert } from "lucide-react";
 import type { TranscriptEvent } from "@/data/serverSource";
+import { usePendingHints, type PendingHint } from "@/data/pendingHints";
 import Markdown from "@/components/live/tool-renderers/Markdown";
 import { asRecord, coerce } from "@/components/live/AgentTranscript";
 import { getSeverityDot } from "@/lib/vulnerability-utils";
@@ -32,6 +33,7 @@ export function AgentFeed({
   search = "",
   before,
   live,
+  run = null,
 }: {
   agentId: string;
   events: TranscriptEvent[];
@@ -46,7 +48,11 @@ export function AgentFeed({
   before?: ReactNode;
   /** The agent is still working: show a "working" line at the end. */
   live: boolean;
+  /** The run, for the hints sent to this agent that it has not read yet. */
+  run?: string | null;
 }) {
+  const allPending = usePendingHints(run);
+  const pending = useMemo(() => allPending.filter((h) => h.agentId === agentId), [allPending, agentId]);
   const mine = useMemo(() => agentEvents(events, agentId), [events, agentId]);
   const previous = useRef<FeedItem[]>([]);
   const items = useMemo(() => {
@@ -144,7 +150,7 @@ export function AgentFeed({
               Show {Math.min(hiddenCount, WINDOW)} earlier of {hiddenCount}
             </button>
           )}
-          {shown.length === 0 && (
+          {shown.length === 0 && pending.length === 0 && (
             <p className="py-8 text-center text-sm text-[#666]">
               {query ? "Nothing here matches that search." : live ? "Starting up…" : "No recorded activity."}
             </p>
@@ -172,6 +178,7 @@ export function AgentFeed({
               />
             </div>
           ))}
+          {!query && pending.map((hint) => <PendingHintBubble key={hint.id} hint={hint} />)}
           {live && shown.length > 0 && !query && (
             <p className="flex items-center gap-2 px-2 pt-1 text-xs text-[#666]">
               <Loader2 className="h-3 w-3 animate-spin" /> Working…
@@ -192,6 +199,27 @@ export function AgentFeed({
           <ArrowDown className="h-4 w-4" />
         </button>
       )}
+    </div>
+  );
+}
+
+/** A hint sent to this agent that it has not read yet: shown so it is not mistaken for lost. */
+function PendingHintBubble({ hint }: { hint: PendingHint }) {
+  return (
+    <div className="animate-entry-in flex justify-end py-1.5">
+      <div className="max-w-[85%] rounded-xl rounded-tr-sm border border-dashed border-sky-500/30 bg-sky-500/[0.04] px-3.5 py-2">
+        <p className="mb-1 flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wide text-sky-300/70">
+          <MessageSquareQuote className="h-3 w-3" /> Operator hint
+          <span className="font-normal normal-case tracking-normal text-[#666]">{clock(hint.at)}</span>
+        </p>
+        <p className="whitespace-pre-wrap break-words text-[13px] text-[#bbb]">{hint.text}</p>
+        <p className="mt-1.5 flex items-center gap-1.5 text-[11px] text-[#777]">
+          <Loader2 className="h-3 w-3 animate-spin" />
+          {hint.delivery === "resumed"
+            ? "Sent · starting the scan back up with it"
+            : "Sent · the agent reads it at its next step"}
+        </p>
+      </div>
     </div>
   );
 }

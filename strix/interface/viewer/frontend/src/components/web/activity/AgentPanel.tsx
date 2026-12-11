@@ -172,6 +172,7 @@ export function AgentPanel({
             onOpenFinding={onOpenFinding}
             search={search}
             live={isLive(agent.status)}
+            run={run}
             before={<Instructions agent={agent} />}
           />
         </>

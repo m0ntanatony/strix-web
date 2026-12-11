@@ -7,7 +7,14 @@ import {
   useState,
 } from "react";
 import { ArrowUp, ChevronDown, ChevronUp, Loader2, Sparkles } from "lucide-react";
-import { fetchLiveAgents, steerAgent, type LiveAgent, type TranscriptAgent } from "@/data/serverSource";
+import {
+  fetchLiveAgents,
+  steerAgent,
+  type LiveAgent,
+  type TranscriptAgent,
+  type TranscriptEvent,
+} from "@/data/serverSource";
+import { addPendingHint } from "@/data/pendingHints";
 import { useWebMode } from "@/lib/web-mode";
 import { track } from "@/lib/cta";
 import { cn } from "@/lib/utils";
@@ -40,6 +47,14 @@ interface ScanPromptComposerProps {
   /** Word it as the operator's hint to the agents (activity view). */
   hint?: boolean;
   className?: string;
+  /**
+   * The run and its transcript: a sent message is shown as waiting until the
+   * transcript carries it (the agent reads it at its next step).
+   */
+  runName?: string | null;
+  events?: TranscriptEvent[];
+  /** Sent. "resumed": the scan was not running and is starting back up. */
+  onSent?: (delivery: "steered" | "resumed") => void;
 }
 
 /**
@@ -57,6 +72,9 @@ export function ScanPromptComposer({
   targetAgentId,
   hint = false,
   className,
+  runName,
+  events,
+  onSent,
 }: ScanPromptComposerProps) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const [expanded, setExpanded] = useState(false);
@@ -190,6 +208,8 @@ export function ScanPromptComposer({
     setSending(false);
     if (res.ok) {
       setValue("");
+      addPendingHint(runName ?? null, targetId, message, res.delivery, events ?? []);
+      onSent?.(res.delivery);
       setFeedback(
         res.delivery === "resumed" ? "Sent — the scan is starting back up" : `Sent to ${name}`
       );
@@ -199,7 +219,7 @@ export function ScanPromptComposer({
     } else {
       setFeedback("Could not send that message. Try again.");
     }
-  }, [sending, value, targetId, targetName]);
+  }, [sending, value, targetId, targetName, runName, events, onSent]);
 
   if (!expanded) {
     return (
