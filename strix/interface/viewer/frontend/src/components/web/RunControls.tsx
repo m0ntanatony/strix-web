@@ -1,64 +1,22 @@
 import { useEffect, useRef, useState } from "react";
-import {
-  Download,
-  FileText,
-  Loader2,
-  Pencil,
-  Play,
-  RotateCcw,
-  ScrollText,
-  Square,
-  Trash2,
-} from "lucide-react";
+import { Copy, Download, FileText, Loader2, MoreHorizontal, Play, RotateCcw, ScrollText, Square, Trash2 } from "lucide-react";
 import {
   deleteScan,
   downloadUrl,
   fetchScanLog,
-  renameScan,
   resumeScan,
   retryScan,
   stopScan,
+  type ActionResult,
   type DownloadFormat,
   type JobStatus,
-  type LabRunMeta,
   type RunWebInfo,
 } from "@/data/serverSource";
 import { cn } from "@/lib/utils";
+import { MenuDivider, MenuItem, Popover } from "@/components/web/Menu";
 
-const LAB_KIND: Record<string, string> = {
-  one_day: "1-day hunt",
-  zero_day: "0-day hunt",
-  watch_diff: "commit review",
-  silent_fix: "silent-fix hunt",
-};
-
-/** Which project and versions a research-lab run is testing, and where they run. */
-function LabStrip({ lab, preparing }: { lab: LabRunMeta; preparing: boolean }) {
-  return (
-    <div className="rounded-lg border border-emerald-500/20 bg-emerald-500/[0.04] px-3 py-2 text-[12px]">
-      <div className="flex flex-wrap items-center gap-2 text-[#ccc]">
-        <span className="font-medium text-emerald-300">Lab · {LAB_KIND[lab.kind] ?? lab.kind}</span>
-        <span>{lab.project_name}</span>
-        {preparing && (
-          <span className="inline-flex items-center gap-1 text-amber-300">
-            <Loader2 className="h-3 w-3 animate-spin" /> bringing the app up
-          </span>
-        )}
-      </div>
-      <div className="mt-1 flex flex-wrap gap-x-4 gap-y-0.5 font-mono text-[11px] text-[#888]">
-        {Object.entries(lab.slots).map(([slot, sha]) => (
-          <span key={slot}>
-            {slot} {sha.slice(0, 10)}
-            {lab.urls[slot] ? <span className="text-sky-300"> {lab.urls[slot]}</span> : " (source)"}
-          </span>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-const button =
-  "inline-flex items-center gap-1.5 rounded-lg border border-[#333] px-3 py-1.5 text-xs font-medium text-[#ddd] transition-colors hover:border-[#555] hover:bg-white/[0.05] disabled:opacity-40";
+const iconButton =
+  "inline-flex h-7 w-7 items-center justify-center rounded-md border border-[#2a2a2a] text-[#aaa] transition-colors hover:border-[#444] hover:bg-white/[0.05] hover:text-white disabled:opacity-40";
 
 const DOWNLOADS: { format: DownloadFormat; label: string }[] = [
   { format: "pdf", label: "PDF report" },
@@ -68,15 +26,14 @@ const DOWNLOADS: { format: DownloadFormat; label: string }[] = [
 ];
 
 /**
- * Lifecycle controls for one run in the web UI: stop a live scan, resume an
- * interrupted one, open its process log, download reports, or delete it.
+ * A scan's actions as a small toolbar: stop or resume (the one labelled
+ * button), run again, downloads, and the rest under a menu.
  */
-export function RunControls({
+export function RunActions({
   run,
   info,
   finished,
   onChanged,
-  onOpenLog,
   onDeleted,
   onOpenRun,
 }: {
@@ -84,151 +41,135 @@ export function RunControls({
   info: RunWebInfo | null;
   finished: boolean;
   onChanged: () => void;
-  onOpenLog: () => void;
   onDeleted: () => void;
   /** Open a run this one spawned (a retry). */
   onOpenRun?: (name: string) => void;
 }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [menu, setMenu] = useState<"download" | "more" | null>(null);
+  const downloadRef = useRef<HTMLButtonElement>(null);
+  const moreRef = useRef<HTMLButtonElement>(null);
   const active = info?.active ?? false;
-  // The run name an action created (a retry), so the caller can open it.
-  const lastRun = useRef<string | null>(null);
 
-  const act = async (
-    name: string,
-    fn: () => Promise<{ ok: boolean; error?: string; data?: Record<string, unknown> }>
-  ) => {
+  const act = async (name: string, fn: () => Promise<ActionResult>) => {
     setBusy(name);
     setError(null);
     const result = await fn();
     setBusy(null);
-    lastRun.current = typeof result.data?.run === "string" ? result.data.run : null;
     if (!result.ok) setError(result.error ?? "Action failed.");
     else onChanged();
-    return result.ok;
+    return result;
   };
+  const spin = <Loader2 className="h-3.5 w-3.5 animate-spin" />;
 
-  const lab = info?.job?.lab;
   return (
-    <div className="space-y-2">
-      {lab && <LabStrip lab={lab} preparing={info?.job?.state === "preparing"} />}
-      <div className="flex flex-wrap items-center gap-2">
-        {active && (
-          <button
-            className={cn(button, "border-red-500/40 text-red-300 hover:border-red-500/70")}
-            disabled={busy !== null}
-            onClick={() => {
-              if (window.confirm("Stop this scan? Findings so far are kept and it can be resumed.")) {
-                void act("stop", () => stopScan(run));
-              }
-            }}
-          >
-            {busy === "stop" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Square className="h-3.5 w-3.5" />}
-            Stop scan
-          </button>
-        )}
-        {!active && info?.resumable && (
-          <button
-            className={cn(button, "border-emerald-500/40 text-emerald-300 hover:border-emerald-500/70")}
-            disabled={busy !== null}
-            onClick={() => void act("resume", () => resumeScan(run))}
-          >
-            {busy === "resume" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
-            Resume
-          </button>
-        )}
-        {!active && (info?.job?.request != null) && (
-          <button
-            className={button}
-            disabled={busy !== null}
-            title="Start the same scan again as a new run"
-            onClick={async () => {
-              const result = await act("retry", () => retryScan(run));
-              if (result && lastRun.current && onOpenRun) onOpenRun(lastRun.current);
-            }}
-          >
-            {busy === "retry" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RotateCcw className="h-3.5 w-3.5" />}
-            Run again
-          </button>
-        )}
+    <div className="flex flex-shrink-0 items-center gap-1.5">
+      {error && <span className="mr-1 max-w-[14rem] truncate text-xs text-red-400" title={error}>{error}</span>}
+      {active ? (
         <button
-          className={button}
+          className="inline-flex h-7 items-center gap-1.5 rounded-md border border-red-500/35 px-2.5 text-xs font-medium text-red-300 transition-colors hover:border-red-500/70 hover:bg-red-500/[0.06] disabled:opacity-40"
           disabled={busy !== null}
-          onClick={async () => {
-            const next = window.prompt("Name this scan", info?.job?.title ?? "");
-            if (next === null) return;
-            await act("rename", () => renameScan(run, next));
+          onClick={() => {
+            if (window.confirm("Stop this scan? Findings so far are kept and it can be resumed.")) {
+              void act("stop", () => stopScan(run));
+            }
           }}
         >
-          <Pencil className="h-3.5 w-3.5" /> Rename
+          {busy === "stop" ? spin : <Square className="h-3 w-3" />} Stop
         </button>
-        {(info?.job?.has_log ?? false) && (
-          <button className={button} onClick={onOpenLog}>
-            <ScrollText className="h-3.5 w-3.5" /> Process log
-          </button>
-        )}
-        <DownloadMenu run={run} finished={finished} />
-        {!active && (
-          <button
-            className={cn(button, "ml-auto hover:text-red-300")}
-            disabled={busy !== null}
-            onClick={async () => {
-              if (window.confirm(`Delete run "${run}" and all of its files? This cannot be undone.`)) {
-                if (await act("delete", () => deleteScan(run))) onDeleted();
-              }
-            }}
-          >
-            {busy === "delete" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
-            Delete
-          </button>
+      ) : info?.resumable ? (
+        <button
+          className="inline-flex h-7 items-center gap-1.5 rounded-md border border-emerald-500/35 px-2.5 text-xs font-medium text-emerald-300 transition-colors hover:border-emerald-500/70 hover:bg-emerald-500/[0.06] disabled:opacity-40"
+          disabled={busy !== null}
+          onClick={() => void act("resume", () => resumeScan(run))}
+        >
+          {busy === "resume" ? spin : <Play className="h-3 w-3" />} Resume
+        </button>
+      ) : null}
+      {!active && info?.job?.request != null && (
+        <button
+          className={iconButton}
+          disabled={busy !== null}
+          title="Run again (the same scan as a new run)"
+          aria-label="Run again"
+          onClick={async () => {
+            const result = await act("retry", () => retryScan(run));
+            const next = result.ok && typeof result.data.run === "string" ? result.data.run : null;
+            if (next && onOpenRun) onOpenRun(next);
+          }}
+        >
+          {busy === "retry" ? spin : <RotateCcw className="h-3.5 w-3.5" />}
+        </button>
+      )}
+      <div className="relative">
+        <button
+          ref={downloadRef}
+          className={iconButton}
+          title="Download"
+          aria-label="Download"
+          aria-expanded={menu === "download"}
+          onClick={() => setMenu((m) => (m === "download" ? null : "download"))}
+        >
+          <Download className="h-3.5 w-3.5" />
+        </button>
+        {menu === "download" && (
+          <Popover anchor={downloadRef} onClose={() => setMenu(null)} width={220}>
+            {!finished && (
+              <p className="px-3 py-1.5 text-[11px] text-[#777]">Still running: reports are partial.</p>
+            )}
+            {DOWNLOADS.map((d) => (
+              <a
+                key={d.format}
+                href={downloadUrl(run, d.format)}
+                onClick={() => setMenu(null)}
+                className="flex items-center gap-2 px-3 py-1.5 text-[13px] text-[#ccc] hover:bg-white/[0.06] hover:text-white"
+              >
+                <FileText className="h-3.5 w-3.5 text-[#777]" />
+                {d.label}
+              </a>
+            ))}
+          </Popover>
         )}
       </div>
-      {info?.stale && !info?.stop_reason && (
-        <p className="text-xs text-amber-300/90">
-          The scan process for this run is no longer running (the server or container may have restarted).
-          Resume it to continue where it stopped.
-        </p>
-      )}
-      {error && <p className="text-xs text-red-400">{error}</p>}
-    </div>
-  );
-}
-
-function DownloadMenu({ run, finished }: { run: string; finished: boolean }) {
-  const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
-    };
-    document.addEventListener("mousedown", onDown);
-    return () => document.removeEventListener("mousedown", onDown);
-  }, [open]);
-  return (
-    <div className="relative" ref={ref}>
-      <button className={button} onClick={() => setOpen((o) => !o)}>
-        <Download className="h-3.5 w-3.5" /> Download
-      </button>
-      {open && (
-        <div className="absolute left-0 z-50 mt-1.5 w-56 overflow-hidden rounded-lg border border-[#333] bg-[#0a0a0a] py-1 shadow-2xl">
-          {!finished && (
-            <p className="px-3 py-1.5 text-[11px] text-[#777]">The scan is still running; reports are partial.</p>
-          )}
-          {DOWNLOADS.map((d) => (
-            <a
-              key={d.format}
-              href={downloadUrl(run, d.format)}
-              onClick={() => setOpen(false)}
-              className="flex items-center gap-2 px-3 py-2 text-sm text-[#ccc] hover:bg-white/[0.06] hover:text-white"
-            >
-              <FileText className="h-3.5 w-3.5 text-[#777]" />
-              {d.label}
-            </a>
-          ))}
-        </div>
-      )}
+      <div className="relative">
+        <button
+          ref={moreRef}
+          className={iconButton}
+          title="More"
+          aria-label="More actions"
+          aria-expanded={menu === "more"}
+          onClick={() => setMenu((m) => (m === "more" ? null : "more"))}
+        >
+          {busy === "delete" ? spin : <MoreHorizontal className="h-3.5 w-3.5" />}
+        </button>
+        {menu === "more" && (
+          <Popover anchor={moreRef} onClose={() => setMenu(null)} width={200}>
+            <MenuItem
+              icon={Copy}
+              label="Copy run name"
+              onClick={() => {
+                void navigator.clipboard?.writeText(run);
+                setMenu(null);
+              }}
+            />
+            <MenuDivider />
+            <MenuItem
+              icon={Trash2}
+              label="Delete"
+              danger
+              disabled={active || busy !== null}
+              hint={active ? "stop it first" : undefined}
+              onClick={async () => {
+                setMenu(null);
+                if (window.confirm(`Delete run "${run}" and all of its files? This cannot be undone.`)) {
+                  if ((await act("delete", () => deleteScan(run))).ok) onDeleted();
+                }
+              }}
+            />
+          </Popover>
+        )}
+      </div>
     </div>
   );
 }

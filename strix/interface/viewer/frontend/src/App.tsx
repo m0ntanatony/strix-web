@@ -3,7 +3,6 @@ import {
   ArrowLeft,
   AlertCircle,
   Bot,
-  CircleAlert,
   Mail,
   ChevronDown,
   Radar,
@@ -65,7 +64,8 @@ import { TrustToast } from "@/components/TrustToast";
 import FeedbackView from "@/components/FeedbackView";
 import { ProInlineCta } from "@/components/ProCta";
 import { useWebMode } from "@/lib/web-mode";
-import { RunControls, ScanLogView } from "@/components/web/RunControls";
+import { ScanLogView } from "@/components/web/RunControls";
+import { ScanHeader, ScanTabs } from "@/components/web/ScanHeader";
 import WebSidebar from "@/components/web/WebSidebar";
 import { ActivityView } from "@/components/web/activity/ActivityView";
 
@@ -554,7 +554,7 @@ export default function App() {
               click flash the whole pane. */}
           <div
             key={web ? (activeRun ?? "launched") : `${activeRun ?? "launched"}:${view}:${selectedId ?? ""}`}
-            className="animate-page-in space-y-6"
+            className={cn("animate-page-in", web ? "space-y-4" : "space-y-6")}
           >
           {view === "launch" && web ? (
             <Suspense fallback={<ViewLoading />}>
@@ -640,35 +640,45 @@ export default function App() {
             </div>
           ) : run && counts ? (
             <>
-              <SummaryHeader summary={run.summary} title={web ? runListTitle : null} />
-              {web && shownRunName && (
-                <RunControls
+              {web && shownRunName ? (
+                <ScanHeader
                   run={shownRunName}
+                  title={
+                    runListTitle ||
+                    runTitle(run.summary.targets[0] ?? null, run.summary.runName ?? run.summary.runId ?? shownRunName)
+                  }
+                  targets={run.summary.targets}
+                  facts={[
+                    run.summary.scanMode,
+                    formatDuration(run.summary.durationSeconds),
+                    run.summary.status,
+                  ].filter((f): f is string => !!f)}
                   info={webInfo}
                   finished={run.finished}
+                  status={run.summary.status ?? null}
                   onChanged={onRunChanged}
-                  onOpenLog={() => userSetView("log")}
                   onDeleted={onRunDeleted}
                   onOpenRun={openRunFromList}
+                  tabs={
+                    <WorkspaceTabs
+                      view={view}
+                      onSelect={(v) => {
+                        setSelectedId(null);
+                        userSetView(v);
+                      }}
+                      issues={run.vulnerabilities.length}
+                      agents={agentCount}
+                      hasLog={!!webInfo?.job?.has_log}
+                      live={!!webInfo?.active && !run.finished}
+                    />
+                  }
                 />
-              )}
-              {web && webInfo?.stop_reason && (
-                <StopReasonBanner reason={webInfo.stop_reason} />
+              ) : (
+                <SummaryHeader summary={run.summary} title={null} />
               )}
               <ActionApprovalBanner />
 
-              {web ? (
-                <WorkspaceTabs
-                  view={view}
-                  onSelect={(v) => {
-                    setSelectedId(null);
-                    userSetView(v);
-                  }}
-                  issues={run.vulnerabilities.length}
-                  agents={agentCount}
-                  hasLog={!!webInfo?.job?.has_log}
-                />
-              ) : (
+              {web ? null : (
               /* Tab strip: shown on small screens where the sidebar is hidden. */
               <div className="flex gap-5 border-b border-[#2a2a2a] lg:hidden">
                 <TabButton active={view === "overview"} onClick={() => userSetView("overview")}>
@@ -1170,26 +1180,6 @@ function OverviewTab({
  * the process, so resuming hands the scan a full one again and it runs until
  * it reaches that one too -- which reads as a scan that keeps stopping.
  */
-function StopReasonBanner({ reason }: { reason: { title: string; detail: string } }) {
-  const recurring = /turn limit|Spending limit|stalled/.test(reason.title);
-  return (
-    <div className="animate-card-in flex gap-3 rounded-xl border border-amber-500/25 bg-amber-500/[0.06] p-4">
-      <CircleAlert className="mt-0.5 h-4 w-4 flex-shrink-0 text-amber-400" aria-hidden="true" />
-      <div className="min-w-0 space-y-1">
-        <p className="text-sm font-semibold text-amber-200">{reason.title}</p>
-        {reason.detail && <p className="text-xs leading-relaxed text-[#bbb]">{reason.detail}</p>}
-        {recurring && (
-          <p className="text-xs leading-relaxed text-[#888]">
-            Turn and spending allowances cover one run of the process, so resuming gives the scan
-            a full allowance again and it stops on reaching that one too. Raise the limit to get
-            past it, rather than resuming repeatedly.
-          </p>
-        )}
-      </div>
-    </div>
-  );
-}
-
 function TabButton({
   active,
   onClick,
@@ -1421,6 +1411,7 @@ function WorkspaceTabs({
   agents,
   hasLog,
   logOnly = false,
+  live = false,
 }: {
   view: View;
   onSelect: (view: View) => void;
@@ -1428,22 +1419,16 @@ function WorkspaceTabs({
   agents: number;
   hasLog: boolean;
   logOnly?: boolean;
+  live?: boolean;
 }) {
-  const tabs: { id: View; label: string }[] = logOnly
+  const tabs: { id: View; label: string; count?: number; live?: boolean }[] = logOnly
     ? [{ id: "log", label: "Log" }]
     : [
-        { id: "activity", label: agents > 1 ? `Activity · ${agents} agents` : "Activity" },
+        { id: "activity", label: "Activity", count: agents > 1 ? agents : undefined, live },
         { id: "overview", label: "Overview" },
-        { id: "issues", label: issues > 0 ? `Issues (${issues})` : "Issues" },
+        { id: "issues", label: "Issues", count: issues },
         ...(hasLog ? [{ id: "log" as View, label: "Log" }] : []),
       ];
-  return (
-    <div className="flex gap-6 border-b border-[#2a2a2a]">
-      {tabs.map((t) => (
-        <TabButton key={t.id} active={view === t.id} onClick={() => onSelect(t.id)}>
-          {t.label}
-        </TabButton>
-      ))}
-    </div>
-  );
+  const active: View = view === "agents" ? "activity" : view;
+  return <ScanTabs tabs={tabs} active={active} onSelect={onSelect} />;
 }
