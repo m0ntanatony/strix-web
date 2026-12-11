@@ -15,6 +15,7 @@ from strix.config.models import (
     is_bedrock_route,
     is_claude_model,
     is_known_openai_bare_model,
+    litellm_provider,
     model_supports_reasoning,
     request_timeout_extra_args,
     routes_through_litellm,
@@ -252,12 +253,14 @@ def make_model_settings(
     extra_headers: dict[str, str] | None = None,
     extra_body: dict[str, Any] | None = None,
     has_tools: bool = True,
+    max_output_tokens: int | None = None,
 ) -> ModelSettings:
     headers = _request_headers(model_name, extra_headers)
     model_settings = ModelSettings(
         parallel_tool_calls=parallel_tool_calls if has_tools else None,
         retry=DEFAULT_MODEL_RETRY,
         include_usage=True,
+        max_tokens=reply_token_cap(model_name, max_output_tokens),
         extra_args=request_timeout_extra_args(request_timeout),
         extra_headers=headers,
         extra_body=dict(extra_body) if extra_body else None,
@@ -281,6 +284,33 @@ def make_model_settings(
             ),
         )
     return model_settings
+
+
+# What an Anthropic-route model LiteLLM does not know gets per reply. LiteLLM's
+# own fallback is 4096: with thinking taking its share, a long tool call (a
+# full vulnerability report) is cut off every time. Current Claude models
+# allow 32000 or more.
+UNMAPPED_ANTHROPIC_REPLY_TOKENS = 32_000
+
+
+def reply_token_cap(model_name: str, configured: int | None = None) -> int | None:
+    """The ``max_tokens`` to send for ``model_name``; None leaves it to the route."""
+    if configured:
+        return configured
+    if not routes_through_litellm(model_name):
+        return None
+    from strix.llm.context_budget import mapped_output_limit  # noqa: PLC0415
+
+    if litellm_provider(model_name) == "anthropic" and not mapped_output_limit(model_name):
+        return UNMAPPED_ANTHROPIC_REPLY_TOKENS
+    return None
+
+
+def reply_token_limit(model_name: str, configured: int | None = None) -> int | None:
+    """The output limit a reply of ``model_name`` runs into, when it is known."""
+    from strix.llm.context_budget import mapped_output_limit  # noqa: PLC0415
+
+    return reply_token_cap(model_name, configured) or mapped_output_limit(model_name) or None
 
 
 def _request_headers(

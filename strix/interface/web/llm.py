@@ -48,6 +48,7 @@ async def ask(system: str, messages: str | list[dict[str, str]], *, timeout: flo
         extra_headers=settings.llm.extra_headers,
         extra_body=settings.llm.extra_body,
         has_tools=False,
+        max_output_tokens=settings.llm.max_output_tokens,
     )
     response = await asyncio.wait_for(
         model.get_response(

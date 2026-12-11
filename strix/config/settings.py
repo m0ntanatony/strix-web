@@ -118,6 +118,19 @@ class LlmSettings(BaseSettings):
         ge=0,
         alias="LLM_MAX_TOOL_CALLS_PER_TURN",
     )
+    # Unset: the model's own limit when LiteLLM knows the model, otherwise 32000
+    # on Anthropic routes (LiteLLM's fallback there is 4096, too small for a
+    # report, and thinking counts against it).
+    max_output_tokens: int | None = Field(
+        default=None,
+        ge=256,
+        alias="LLM_MAX_OUTPUT_TOKENS",
+        description=(
+            "Most tokens a model reply may use, thinking included. Empty: the model's known "
+            "limit, or 32000 for an unknown model on an anthropic/ route. Lower it if the "
+            "provider refuses the request; replies cut at this limit cannot run their tool calls."
+        ),
+    )
 
     @field_validator("api_type", "reasoning_effort", mode="before")
     @classmethod

@@ -77,6 +77,7 @@ Everything is in `deploy/web/.env`. Every option is listed, with comments, in
 | `STRIX_DATA_DIR` | Runs, logs, settings, lab clones. Mounted at the same path inside the container. Back this folder up. |
 | `STRIX_WEB_PASSWORD` / `STRIX_WEB_PASSWORD_HASH` | The login. Generate a hash with `docker run --rm -i strix-web strix web --hash-password`. |
 | `STRIX_LLM`, `LLM_API_KEY` | Optional. They override what you save in **Settings → General**. |
+| `LLM_MAX_OUTPUT_TOKENS` | Most tokens one model reply may use, thinking included (also in Settings). Empty: the model's known limit, or 32000 for a model LiteLLM does not know on an `anthropic/` route. Lower it if your provider refuses the request. |
 | `STRIX_TRAFFIC_MAX_MB` | Size limit for one scan's recorded traffic (default 1024). |
 | `STRIX_LAB_*` | Lab limits: free-disk minimum, per-container memory and CPU, how long an app gets to start. |
 

@@ -19,7 +19,7 @@ from agents.tool import CustomTool, FunctionTool, Tool
 from pydantic import ValidationError
 
 from strix.agents.prompt import render_system_prompt
-from strix.config import load_settings
+from strix.config import load_settings, reply_limit
 from strix.config.tool_call_arguments import describe_malformed_arguments
 from strix.core.action_approvals import check_action, separate_tool_timeout
 from strix.tools.agents_graph.tools import (
@@ -272,11 +272,19 @@ def _with_coerced_arguments(tool: FunctionTool) -> FunctionTool:
     nullish = tool.name.startswith(_QUERY_TOOL_PREFIXES)
 
     async def invoke(ctx: Any, raw_input: str) -> Any:
+        cut = reply_limit.cut_call_message(tool.name, ctx)
+        if cut is not None:
+            return cut
         malformed = describe_malformed_arguments(tool.name, raw_input)
         if malformed is not None:
             logger.debug("Tool %s got malformed arguments; asking the model to re-issue", tool.name)
-            return malformed
-        return await invoke_tool(ctx, _coerce_arguments(raw_input, schema, nullish=nullish))
+            return reply_limit.after_call(tool.name, ctx, malformed)
+        try:
+            result = await invoke_tool(ctx, _coerce_arguments(raw_input, schema, nullish=nullish))
+        except Exception as exc:
+            reply_limit.after_call(tool.name, ctx, str(exc))
+            raise
+        return reply_limit.after_call(tool.name, ctx, result)
 
     tool.on_invoke_tool = invoke
     tool._strix_coerced = True  # type: ignore[attr-defined]
@@ -310,6 +318,9 @@ def _function_tool_with_error_result(tool: FunctionTool) -> FunctionTool:
 
 def _custom_tool_as_function_tool(tool: CustomTool) -> FunctionTool:
     async def invoke(ctx: Any, raw_input: str) -> Any:
+        cut = reply_limit.cut_call_message(tool.name, ctx)
+        if cut is not None:
+            return cut
         custom_input = _extract_custom_input(tool, raw_input)
         if not custom_input:
             return f"`{_custom_tool_input_field(tool)}` must be a non-empty string."

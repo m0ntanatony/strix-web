@@ -157,8 +157,11 @@ async def preflight_request(
     """
     from agents.models.interface import ModelTracing
 
+    from strix.config import load_settings
     from strix.core.inputs import make_model_settings
 
+    # The same reply limit the scan's agents send, so a provider that refuses
+    # it says so here rather than on the first agent turn.
     request_settings = make_model_settings(
         None,
         model_name=model_name,
@@ -167,6 +170,7 @@ async def preflight_request(
         extra_headers=extra_headers,
         extra_body=extra_body,
         has_tools=False,
+        max_output_tokens=load_settings().llm.max_output_tokens,
     )
     try:
         await asyncio.wait_for(

@@ -40,7 +40,7 @@ from openai.types.responses.response_usage import ResponseUsage
 from openai.types.shared import Reasoning
 
 from strix.agents.prompt import CACHE_POINT
-from strix.config import codex
+from strix.config import codex, reply_limit
 from strix.config.loader import load_settings
 from strix.config.tool_call_arguments import repair_input
 from strix.config.tool_call_ids import TurnCallIdRewriter, dedupe_input
@@ -304,8 +304,10 @@ class _TurnGuardModel(Model):
         stream_idle_timeout: float | None = None,
         first_event_timeout: float | None = None,
         total_timeout: float | None = None,
+        reply_token_limit: int | None = None,
     ) -> None:
         self._inner = inner
+        self._reply_token_limit = reply_token_limit
         self._max_tool_calls_per_turn = max_tool_calls_per_turn
         self._stream_idle_timeout = stream_idle_timeout
         self._first_event_timeout = first_event_timeout
@@ -313,6 +315,15 @@ class _TurnGuardModel(Model):
 
     def _limiter(self) -> TurnToolCallLimiter:
         return TurnToolCallLimiter(self._max_tool_calls_per_turn)
+
+    def _flag_cut(self, output: Any, usage: Any) -> None:
+        flagged = reply_limit.flag_cut_reply(output, usage, self._reply_token_limit)
+        if flagged:
+            logger.warning(
+                "reply hit the output limit of %d tokens; %d tool call(s) in it are refused",
+                self._reply_token_limit,
+                flagged,
+            )
 
     def _log_dropped(self, limiter: TurnToolCallLimiter) -> None:
         if limiter.dropped:
@@ -362,6 +373,7 @@ class _TurnGuardModel(Model):
         limiter = self._limiter()
         response.output = limiter.filter_items(rewriter.rewrite_items(list(response.output)))
         self._log_dropped(limiter)
+        self._flag_cut(response.output, response.usage)
         return response
 
     async def stream_response(
@@ -403,6 +415,8 @@ class _TurnGuardModel(Model):
             total=self._total_timeout,
         ):
             guarded = _guard_event(event, rewriter, limiter)
+            if isinstance(guarded, ResponseCompletedEvent):
+                self._flag_cut(list(guarded.response.output), guarded.response.usage)
             if guarded is not None:
                 yield guarded
         self._log_dropped(limiter)
@@ -668,7 +682,7 @@ class StrixProvider(MultiProvider):
                 model = request_log.RequestLoggingModel(
                     model,
                     model_name=resolved_name,
-                    provider=_litellm_provider(resolved_name),
+                    provider=litellm_provider(resolved_name),
                     base_url=self._override_base_url or llm.api_base,
                     route="litellm",
                     abandoned_only=True,
@@ -689,6 +703,7 @@ class StrixProvider(MultiProvider):
         return _TurnGuardModel(
             model,
             max_tool_calls_per_turn=llm.max_tool_calls_per_turn,
+            reply_token_limit=None if slug else _reply_limit_for(resolved_name, llm),
             stream_idle_timeout=idle_timeout,
             first_event_timeout=first_event_timeout,
             total_timeout=total_timeout,
@@ -702,7 +717,17 @@ def _routes_via_litellm(model: Model) -> bool:
     return isinstance(model, LitellmModel)
 
 
-def _litellm_provider(model_name: str) -> str | None:
+def _reply_limit_for(model_name: str, llm: Any) -> int | None:
+    from strix.core.inputs import reply_token_limit
+
+    try:
+        return reply_token_limit(model_name, llm.max_output_tokens)
+    except Exception:  # noqa: BLE001 - a guard, never a reason to fail the model
+        logger.debug("no reply token limit for %s", model_name, exc_info=True)
+        return None
+
+
+def litellm_provider(model_name: str) -> str | None:
     """The provider LiteLLM will route ``model_name`` to, if it can tell."""
     try:
         import litellm

@@ -68,6 +68,11 @@ def context_window(model: str) -> int:
     return resolved or load_settings().context.fallback_context_tokens
 
 
+def mapped_output_limit(model: str) -> int:
+    """Max output tokens LiteLLM knows for ``model``; 0 when it does not know the model."""
+    return _model_info(model)["max_output_tokens"]
+
+
 def output_limit(model: str) -> int:
     """Max output tokens for ``model`` (a conservative default when unmapped)."""
     return _model_info(model)["max_output_tokens"] or _DEFAULT_OUTPUT_TOKENS
