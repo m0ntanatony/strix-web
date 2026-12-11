@@ -9,6 +9,7 @@ import json
 import os
 import stat
 import subprocess
+import threading
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -366,3 +367,68 @@ def test_a_failed_build_keeps_the_running_container(
     assert (result["state"], result["step"]) == ("failed", "build")
     calls = repos["record"].read_text().splitlines()
     assert len(calls) == 1  # built, never restarted
+
+
+# -- a server run from the checkout itself -------------------------------------
+
+
+def _helper(repos: dict[str, Any]) -> tuple[update_helper.Helper, Any]:
+    log = (repos["dir"] / "last.log").open("a", encoding="utf-8")
+    return update_helper.Helper(repos["spec"], log), log
+
+
+def test_a_checkout_install_pulls_then_restarts(repos: dict[str, Any], tmp_path: Path) -> None:
+    helper, log = _helper(repos)
+    with log:
+        assert helper.update_checkout(tmp_path / "elsewhere-venv") is True
+    result = json.loads((repos["dir"] / "last.json").read_text())
+    assert (result["state"], result["step"]) == ("ok", "restart")
+    assert (repos["checkout"] / "app.txt").read_text() == "v2\n"
+    assert not repos["record"].exists()  # no docker involved
+    helper, log = _helper(repos)
+    with log:
+        assert helper.update_checkout(tmp_path / "elsewhere-venv") is False  # up to date
+
+
+def test_a_checkout_install_puts_code_back_when_dependencies_cannot_be_installed(
+    repos: dict[str, Any], tmp_path: Path
+) -> None:
+    (repos["work"] / "uv.lock").write_text("changed\n")
+    _git(repos["work"], "add", ".")
+    _git(repos["work"], "commit", "-qm", "deps")
+    _git(repos["work"], "push", "-q", "origin", "HEAD:main")
+    before = _git(repos["checkout"], "rev-parse", "HEAD")
+    helper, log = _helper(repos)
+    with log, pytest.raises(update_helper.StepError, match="dependencies changed"):
+        helper.update_checkout(tmp_path / "not-the-checkout-venv")
+    assert _git(repos["checkout"], "rev-parse", "HEAD") == before
+    assert (repos["checkout"] / "app.txt").read_text() == "v1\n"
+
+
+@pytest.mark.usefixtures("built")
+def test_the_updater_updates_a_checkout_in_place(
+    repos: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(updater, "own_container_id", lambda: None)
+    monkeypatch.setattr(updater, "checkout_root", lambda: repos["checkout"])
+    data = tmp_path / "data"
+    up = Updater(data, JobManager(data), VersionService(data))
+    assert up.status()["available"] is False  # cannot restart itself
+    restarted: list[bool] = []
+    up.restart = lambda: restarted.append(True)
+    assert up.status() | {"busy": False, "last": None} == {
+        "available": True,
+        "mode": "checkout",
+        "checkout": str(repos["checkout"]),
+        "busy": False,
+        "last": None,
+    }
+    monkeypatch.setattr(up.versions, "repo", lambda: repos["spec"]["repo"])
+    record = up.start()
+    assert record["state"] == "running"
+    for thread in [t for t in threading.enumerate() if t.name == "strix-web-update"]:
+        thread.join(30)
+    assert restarted == [True]
+    assert up.last()["state"] == "ok"
+    assert up.busy() is False
+    assert (repos["checkout"] / "app.txt").read_text() == "v2\n"

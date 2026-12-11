@@ -37,6 +37,7 @@ export default function VersionSettings() {
   // While an update runs the server restarts: keep asking until it answers again.
   const [waiting, setWaiting] = useState(false);
   const waitingRef = useRef(false);
+  const startedFromRef = useRef<string | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -62,6 +63,10 @@ export default function VersionSettings() {
       if (next && !next.updater.busy) {
         waitingRef.current = false;
         setWaiting(false);
+        // Back on a new version: load its UI too.
+        if (next.updater.last?.state === "ok" && next.running.commit && next.running.commit !== startedFromRef.current) {
+          window.location.reload();
+        }
       }
     }, 2500);
     return () => clearInterval(timer);
@@ -83,6 +88,7 @@ export default function VersionSettings() {
       setStatus(res.data);
       setConfirmScans(null);
       if (action === "update") {
+        startedFromRef.current = status?.running.commit ?? null;
         waitingRef.current = true;
         setWaiting(true);
         setShowLog(true);
@@ -238,7 +244,7 @@ export default function VersionSettings() {
         <div className="space-y-3 border-t border-[#1c1c1c] pt-4">
           {!updater.available ? (
             <p className="text-xs text-[#888]">
-              Updating from here needs the docker compose deployment (deploy/web): {updater.reason}
+              Updating from here needs a git checkout or the docker compose deployment (deploy/web): {updater.reason}
             </p>
           ) : confirmScans ? (
             <div className="space-y-2 rounded-lg border border-amber-500/25 bg-amber-500/[0.06] p-3">
@@ -273,13 +279,15 @@ export default function VersionSettings() {
                 {updating ? "Updating…" : "Update now"}
               </button>
               <span className="text-xs text-[#777]">
-                Pulls {config.branch} into {updater.checkout ?? "the checkout"} and rebuilds the container. The UI is back in a few minutes.
+                {updater.mode === "checkout"
+                  ? `Pulls ${config.branch} into ${updater.checkout ?? "the checkout"} and restarts the server. The UI is back in seconds.`
+                  : `Pulls ${config.branch} into ${updater.checkout ?? "the checkout"} and rebuilds the container. The UI is back in a few minutes.`}
               </span>
             </div>
           )}
           {error && <p className="text-sm text-red-300">{error}</p>}
           {updating && waiting && (
-            <p className="text-xs text-[#888]">Waiting for the server to come back after the rebuild…</p>
+            <p className="text-xs text-[#888]">Waiting for the server to come back…</p>
           )}
         </div>
       </Card>

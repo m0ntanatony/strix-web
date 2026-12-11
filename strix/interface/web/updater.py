@@ -1,6 +1,9 @@
 """Update this strix web deployment from the UI.
 
-The server runs as a docker compose service built from a git checkout on the
+Run from a git checkout (no container): fast-forward the checkout, sync the
+dependencies if they changed, and restart the server process in place.
+
+In docker: the server runs as a docker compose service built from a git checkout on the
 host. Updating it means: fast-forward that checkout to the newest commit of the
 strix web repository, then ``docker compose up -d --build`` the service. The
 server cannot do that to itself (the rebuild replaces its container), so it
@@ -23,6 +26,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -30,11 +34,14 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
-from strix.interface.web.versions import build_info
+from strix.interface.web.update_helper import Helper, StepError
+from strix.interface.web.versions import build_info, checkout_root
 from strix.utils.secret_files import write_secret_text
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from strix.interface.web.jobs import JobManager
     from strix.interface.web.versions import VersionService
 
@@ -75,6 +82,13 @@ class Deployment:
     checkout: str
     socket: str
     data_dir: str
+
+
+@dataclass
+class CheckoutInstall:
+    """The server runs from this git checkout directly (no container)."""
+
+    checkout: str
 
 
 def own_container_id() -> str | None:
@@ -132,10 +146,19 @@ class Updater:
         self.jobs = jobs
         self.versions = versions
         self._lock = threading.Lock()
+        # Set by `strix web`: stop serving and re-exec the process (checkout installs).
+        self.restart: Callable[[], None] | None = None
 
     # -- where we run ----------------------------------------------------------
 
-    def locate(self) -> Deployment:
+    def locate(self) -> Deployment | CheckoutInstall:
+        if own_container_id() is None and (checkout_root() / ".git").exists():
+            if self.restart is None:
+                raise UpdateError("This server cannot restart itself.")
+            return CheckoutInstall(checkout=str(checkout_root()))
+        return self._compose_deployment()
+
+    def _compose_deployment(self) -> Deployment:
         if shutil.which("docker") is None:
             raise UpdateError("Not running in the strix web container (no docker CLI).")
         container = own_container_id()
@@ -228,7 +251,14 @@ class Updater:
             deployment = self.locate()
         except UpdateError as exc:
             return {"available": False, "reason": str(exc)}
-        return {"available": True, "checkout": deployment.checkout, "project": deployment.project}
+        if isinstance(deployment, CheckoutInstall):
+            return {"available": True, "mode": "checkout", "checkout": deployment.checkout}
+        return {
+            "available": True,
+            "mode": "compose",
+            "checkout": deployment.checkout,
+            "project": deployment.project,
+        }
 
     def status(self) -> dict[str, Any]:
         return {**self.availability(), "busy": self.busy(), "last": self.last()}
@@ -256,11 +286,70 @@ class Updater:
             try:
                 for name in active:
                     self.jobs.stop(name)
+                if isinstance(deployment, CheckoutInstall):
+                    return self._update_in_place(
+                        deployment, repo, config.branch, config.token, reason, active
+                    )
                 return self._launch(deployment, repo, config.branch, config.token, reason, active)
             except Exception:
                 with contextlib.suppress(OSError):
                     self._lock_path().unlink()
                 raise
+
+    def _begin(self, repo: str, branch: str, reason: str, stopped: list[str]) -> dict[str, Any]:
+        record = {
+            "state": "running",
+            "step": "starting",
+            "reason": reason,
+            "from": build_info().get("commit"),
+            "repo": repo,
+            "branch": branch,
+            "started_at": _now(),
+            "stopped_scans": stopped,
+        }
+        (self.dir / "last.log").write_text("", encoding="utf-8")
+        (self.dir / "last.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
+        return record
+
+    def _update_in_place(
+        self,
+        install: CheckoutInstall,
+        repo: str,
+        branch: str,
+        token: str | None,
+        reason: str,
+        stopped: list[str],
+    ) -> dict[str, Any]:
+        record = self._begin(repo, branch, reason, stopped)
+        spec = {
+            "repo": repo,
+            "branch": branch,
+            "token": token,
+            "checkout": install.checkout,
+            "update_dir": str(self.dir.resolve()),
+        }
+        threading.Thread(
+            target=self._run_in_place, args=(spec,), name="strix-web-update", daemon=True
+        ).start()
+        return record
+
+    def _run_in_place(self, spec: dict[str, Any]) -> None:
+        restart = False
+        try:
+            with (self.dir / "last.log").open("a", encoding="utf-8") as log:
+                helper = Helper(spec, log)
+                try:
+                    restart = helper.update_checkout(Path(sys.prefix))
+                except (StepError, OSError, subprocess.SubprocessError) as exc:
+                    helper.say(f"FAILED: {exc}")
+                    helper.save(state="failed", error=str(exc), finished_at=_now())
+        except OSError:
+            logger.exception("update failed")
+        finally:
+            with contextlib.suppress(OSError):
+                self._lock_path().unlink()
+        if restart and self.restart is not None:
+            self.restart()
 
     def _launch(
         self,
@@ -272,18 +361,7 @@ class Updater:
         stopped: list[str],
     ) -> dict[str, Any]:
         now = datetime.now(UTC)
-        record = {
-            "state": "running",
-            "step": "starting",
-            "reason": reason,
-            "from": build_info().get("commit"),
-            "repo": repo,
-            "branch": branch,
-            "started_at": now.isoformat(timespec="seconds"),
-            "stopped_scans": stopped,
-        }
-        (self.dir / "last.log").write_text("", encoding="utf-8")
-        (self.dir / "last.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
+        record = self._begin(repo, branch, reason, stopped)
         # Everything the helper needs, the token included, in a private file it
         # deletes on start: never in the helper's command line or environment.
         spec = {

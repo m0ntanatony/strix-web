@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -85,6 +86,11 @@ class Helper:
         )
 
     def update(self) -> None:
+        commit = self.pull()
+        self.rebuild(commit)
+
+    def pull(self) -> str:
+        """Fast-forward the checkout to the branch's newest commit; return it."""
         spec = self.spec
         self.save(step="fetch")
         if not (self.checkout / ".git").exists():
@@ -107,6 +113,51 @@ class Helper:
                 ) from exc
         commit = self.git("rev-parse", "HEAD", capture=True).strip()
         self.save(step="build", to=commit)
+        return commit
+
+    def update_checkout(self, venv: Path) -> bool:
+        """A server run from the checkout itself: pull, sync dependencies if they
+        changed. True when the server should now restart to run the new code."""
+        commit = self.pull()
+        before = str(self.record.get("checkout_before") or "")
+        if commit == before:
+            self.say("Already at the newest commit.")
+            self.save(state="ok", step="done", finished_at=_now())
+            return False
+        changed = self.git(
+            "diff", "--name-only", before, commit, "--", "pyproject.toml", "uv.lock", capture=True
+        ).split()
+        if changed:
+            self.save(step="dependencies")
+            try:
+                self.sync_dependencies(venv)
+            except StepError:
+                self.say(f"Putting the checkout back at {before[:12]}.")
+                self.git("reset", "--keep", before)
+                raise
+        self.save(state="ok", step="restart", finished_at=_now())
+        self.say("Restarting the server.")
+        return True
+
+    def sync_dependencies(self, venv: Path) -> None:
+        if venv.resolve() != (self.checkout / ".venv").resolve():
+            raise StepError(
+                "the dependencies changed and this server's Python is not the checkout's .venv: "
+                "install them yourself, then restart"
+            )
+        uv = shutil.which("uv")
+        if not uv:
+            raise StepError(
+                "the dependencies changed and uv is not installed: run uv sync in the "
+                "checkout, then restart"
+            )
+        self.run(
+            [uv, "sync", "--frozen", "--inexact"], env={**os.environ, "VIRTUAL_ENV": str(venv)}
+        )
+
+    def rebuild(self, commit: str) -> None:
+        """Docker deployment: build the image, then recreate only the service."""
+        spec = self.spec
         compose = ["docker", "compose", "-p", spec["project"],
                    "--project-directory", spec["working_dir"]]  # fmt: skip
         for path in spec["config_files"]:

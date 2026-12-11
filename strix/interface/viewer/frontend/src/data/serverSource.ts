@@ -638,6 +638,7 @@ export interface VersionStatus {
     available: boolean;
     reason?: string;
     checkout?: string;
+    mode?: "checkout" | "compose";
     busy: boolean;
     last: {
       state: "running" | "ok" | "failed" | "lost";

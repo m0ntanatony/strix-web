@@ -111,8 +111,13 @@ def build_info() -> dict[str, Any]:
     return info
 
 
+def checkout_root() -> Path:
+    """The source tree this server runs from (a git checkout when not in an image)."""
+    return Path(__file__).resolve().parents[3]
+
+
 def _checkout_commit() -> str | None:
-    root = Path(__file__).resolve().parents[3]
+    root = checkout_root()
     if not (root / ".git").exists():
         return None
     try:

@@ -88,6 +88,7 @@ def run_web(argv: list[str]) -> int:  # noqa: PLR0915
         )
         return 1
 
+    launch_cwd = Path.cwd()
     data_dir = Path(args.data_dir).expanduser().resolve()
     data_dir.mkdir(parents=True, exist_ok=True)
     # Scans resolve ./strix_runs against the working directory; keep the web
@@ -103,6 +104,12 @@ def run_web(argv: list[str]) -> int:  # noqa: PLR0915
         password_hash=password_hash,
         username=args.username,
     )
+    # Kept in memory for an in-place restart after an update (checkout installs).
+    restart_env = {
+        k: os.environ[k]
+        for k in ("STRIX_WEB_PASSWORD", "STRIX_WEB_PASSWORD_HASH")
+        if k in os.environ
+    }
     # The scan children inherit the environment; they must not see the password.
     os.environ.pop("STRIX_WEB_PASSWORD", None)
     os.environ.pop("STRIX_WEB_PASSWORD_HASH", None)
@@ -122,9 +129,16 @@ def run_web(argv: list[str]) -> int:  # noqa: PLR0915
     state.versions.start()
 
     stop = threading.Event()
+    restart = threading.Event()
 
     def _shutdown(_signum: int, _frame: object) -> None:
         stop.set()
+
+    def _restart() -> None:
+        restart.set()
+        stop.set()
+
+    state.updater.restart = _restart
 
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
@@ -150,6 +164,14 @@ def run_web(argv: list[str]) -> int:  # noqa: PLR0915
     jobs.shutdown()
     httpd.shutdown()
     httpd.server_close()
+    if restart.is_set():
+        # Updated in place: run the new code with the same command line.
+        console.print("[dim]Restarting with the updated version...[/]")
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.chdir(launch_cwd)
+        argv = [sys.executable, *sys.orig_argv[1:]]
+        os.execve(sys.executable, argv, {**os.environ, **restart_env})  # noqa: S606
     return 0
 
 
