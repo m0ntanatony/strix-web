@@ -931,6 +931,8 @@ export interface LabDeployment {
   url: string | null;
   notes?: string[];
   started_at?: string;
+  /** The lab host it runs on; absent on this machine. */
+  host?: string | null;
   containers?: { service: string; state: string; health: string | null; status: string; exit_code: number | null }[];
 }
 
@@ -962,6 +964,8 @@ export interface LabProject {
     auto_teardown?: boolean;
     /** Read from the image when no port is set. */
     detected_port?: number | null;
+    /** A lab host to run on instead of this machine. */
+    host?: string | null;
     detected_for?: string | null;
     exposed_ports?: string[];
   };
@@ -988,6 +992,7 @@ export interface LabProjectSummary {
   error: string | null;
   default_branch: string | null;
   deploy_mode: LabDeployMode;
+  host?: string | null;
   deployments: Record<string, Pick<LabDeployment, "state" | "sha" | "url" | "error">>;
   watch: { enabled: boolean; branch: string | null; last_reviewed: string | null; last_checked: string | null };
   runs: number;
@@ -1101,6 +1106,51 @@ export async function deployLab(id: string, slot: string, ref: string): Promise<
 
 export async function teardownLab(id: string, slot: string): Promise<ActionResult> {
   return toResult(await postJson("/api/lab/teardown", { id, slot }), "teardown_failed");
+}
+
+export interface LabHost {
+  name: string;
+  user: string;
+  host: string;
+  port: number;
+  /** "ssh-ed25519 SHA256:..." per key the host offered when it was added. */
+  fingerprints: string[];
+  trusted: boolean;
+  created: string;
+  checked_at: string | null;
+  error: string | null;
+  caps: {
+    home: string | null;
+    arch: string | null;
+    cpus: number | null;
+    mem_gb: number | null;
+    free_bytes: number | null;
+    docker: string | null;
+    compose: string | null;
+    kvm: boolean;
+    kvm_device: boolean;
+  } | null;
+}
+
+export interface LabHostsPayload {
+  hosts: LabHost[];
+  /** For the login user's authorized_keys. */
+  public_key: string;
+  /** For authorized_keys behind command="/bin/false",restrict,port-forwarding: tunnels only. */
+  relay_public_key: string;
+  users: Record<string, string[]>;
+}
+
+export async function fetchLabHosts(): Promise<LabHostsPayload> {
+  return (await getJson("/api/lab/hosts")) as LabHostsPayload;
+}
+
+export async function addLabHost(body: { name: string; user: string; host: string; port: number }): Promise<ActionResult> {
+  return toResult(await postJson("/api/lab/hosts/add", body), "add_failed");
+}
+
+export async function labHostAction(action: "trust" | "check" | "remove", name: string): Promise<ActionResult> {
+  return toResult(await postJson(`/api/lab/hosts/${action}`, { name }), `${action}_failed`);
 }
 
 export async function resolveLabAdvisory(query: string): Promise<ActionResult> {

@@ -24,9 +24,10 @@ RUN mkdir -p static && cd frontend && npm run build -- --outDir /ui/static --emp
 FROM python:3.12-slim-bookworm
 
 # git clones repository targets; tini reaps the scan processes and forwards
-# signals so a container stop interrupts scans cleanly.
+# signals so a container stop interrupts scans cleanly; the ssh client reaches
+# lab hosts (strix/interface/web/lab_hosts.py).
 RUN apt-get update \
- && apt-get install -y --no-install-recommends git ca-certificates tini \
+ && apt-get install -y --no-install-recommends git ca-certificates tini openssh-client \
  && rm -rf /var/lib/apt/lists/*
 
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv

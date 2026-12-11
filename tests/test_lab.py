@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import io
 import json
+import shlex
 import subprocess
 import sys
 import time
@@ -23,6 +25,7 @@ from strix.interface.web.lab_deploy import (
     run_command,
     sanitize_compose,
 )
+from strix.interface.web.lab_hosts import LabHosts, fingerprint, parse_check, parse_keyscan
 from strix.interface.web.lab_projects import LabError, check_ref, normalize_repo_url
 from strix.interface.web.lab_watch import looks_like_security_fix
 from strix.interface.web.server import WebState, serve_in_thread
@@ -226,6 +229,20 @@ time.sleep(float(os.environ.get("FAKE_SCAN_SECONDS", "60")))
 """
 
 
+HOST_KEY = "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+HOST_CHECK = """home=/home/strixlab
+arch=x86_64
+cpus=16
+mem_kb=102400000
+docker=27.1.0
+compose=2.26.1
+kvm=no
+kvm_access=no
+tar=yes
+free_kb=200000000
+"""
+
+
 class FakeDocker:
     """Answers the docker CLI calls the lab makes; records every call."""
 
@@ -238,8 +255,10 @@ class FakeDocker:
         self.local: set[str] = set()
         self.probes: list[list[str]] = []
         self.answers = True
+        # Commands run on a lab host over ssh (the part after the host).
+        self.remote: list[list[str]] = []
 
-    def __call__(  # noqa: PLR0911
+    def __call__(  # noqa: PLR0911, PLR0912 - one branch per docker command
         self, argv: list[str], timeout: int, env: dict[str, str] | None, log: Path | None
     ) -> tuple[int, str]:
         del timeout
@@ -247,6 +266,27 @@ class FakeDocker:
         if log is not None:
             with log.open("a") as handle:
                 handle.write("fake docker " + " ".join(argv[1:4]) + "\n")
+        if argv[0] == "ssh-keygen":
+            key = Path(argv[argv.index("-f") + 1])
+            key.write_text("PRIVATE\n")
+            key.with_suffix(".pub").write_text(f"ssh-ed25519 {HOST_KEY} strix-lab\n")
+            return 0, ""
+        if argv[0] == "ssh-keyscan":
+            banner = f"# {argv[-1]}:22 SSH-2.0-OpenSSH_9.6\n"
+            return 0, f"{banner}[{argv[-1]}]:2222 ssh-ed25519 {HOST_KEY}\n"
+        if argv[0] == "ssh":
+            command = argv[-1]
+            if "docker version --format" in command:
+                return 0, HOST_CHECK
+            if command.startswith("df -Pk"):
+                return 0, "200000000\n"
+            inner = shlex.split(command)
+            self.remote.append(inner)
+            if inner[:2] == ["docker", "inspect"]:
+                return 0, json.dumps({n: {"IPAddress": "10.9.0.2"} for n in self.networks})
+            if inner[:2] == ["docker", "compose"] and "ps" in inner and "-q" in inner:
+                return 0, "c0ffee\n"
+            return self(inner, 0, env, log)
         if argv[1:3] == ["network", "inspect"]:
             return (0, "[]") if argv[3] in self.networks else (1, "No such network")
         if argv[1:3] == ["network", "create"]:
@@ -552,6 +592,96 @@ def test_resuming_after_the_port_changed_says_so(
     _wait(lambda: state.jobs.read_job(run)["state"] == "failed")
     assert "its port changed" in state.jobs.read_job(run)["error"]
     assert len(_scans(state)) == 1
+
+
+def test_host_keys_and_checks_are_parsed() -> None:
+    keys = parse_keyscan(f"# comment\nexample.org ssh-ed25519 {HOST_KEY}\nx ssh-dss AAAA\nbad\n")
+    assert keys == [("ssh-ed25519", HOST_KEY)]
+    # The same text ssh-keygen -l prints for this key.
+    assert fingerprint(HOST_KEY) == "SHA256:" + __import__("base64").b64encode(
+        __import__("hashlib").sha256(__import__("base64").b64decode(HOST_KEY)).digest()
+    ).decode().rstrip("=")
+    caps = parse_check(HOST_CHECK)
+    assert caps["docker"] == "27.1.0" and caps["compose"] == "2.26.1" and caps["cpus"] == 16
+    assert caps["kvm"] is False and caps["free_bytes"] == 200000000 * 1024
+    denied = parse_check(HOST_CHECK.replace("docker=27.1.0", "docker=permission denied"))
+    assert denied["docker"] is None and "permission denied" in denied["docker_error"]
+
+
+def test_apps_run_on_a_lab_host_behind_a_relay(  # noqa: PLR0915 - one end-to-end story
+    lab_web: tuple[Client, WebState, FakeDocker], upstream: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, state, docker = lab_web
+    sent: list[tuple[str, str, bytes]] = []
+
+    def fake_send(_self: LabHosts, name: str, command: str, write: Any) -> None:
+        buffer = io.BytesIO()
+        write(buffer)
+        sent.append((name, command, buffer.getvalue()))
+
+    monkeypatch.setattr(LabHosts, "send", fake_send)
+    status, payload = client.get("/api/lab/hosts")
+    assert status == 200 and payload["public_key"].startswith("ssh-ed25519 ")
+    assert payload["relay_public_key"].startswith("ssh-ed25519 ")
+    status, payload = client.post(
+        "/api/lab/hosts/add",
+        {"name": "vps", "user": "strixlab", "host": "203.0.113.7", "port": 2222},
+    )
+    assert status == 200, payload
+    assert payload["host"]["trusted"] is False
+    assert payload["host"]["fingerprints"] == [f"ssh-ed25519 {fingerprint(HOST_KEY)}"]
+    deploy = {"mode": "compose", "compose_file": "docker-compose.yml", "entry_service": "web",
+              "port": 80, "host": "vps"}  # fmt: skip
+    project_id = _add_project(client, upstream)
+    # Nothing runs on a host before its key is confirmed.
+    status, payload = client.post("/api/lab/projects/update", {"id": project_id, "deploy": deploy})
+    assert status == 400 and "Confirm the host key" in payload["error"]
+    status, payload = client.post("/api/lab/hosts/trust", {"name": "vps"})
+    assert status == 200, payload
+    assert payload["host"]["error"] is None and payload["host"]["caps"]["cpus"] == 16
+    known_hosts = state.data_dir / ".web/lab/ssh/known_hosts"
+    assert known_hosts.read_text() == f"strixlab-vps ssh-ed25519 {HOST_KEY}\n"
+    status, payload = client.post("/api/lab/projects/update", {"id": project_id, "deploy": deploy})
+    assert status == 200, payload
+
+    status, payload = client.post("/api/lab/launch", {"id": project_id, "kind": "zero_day"})
+    assert status == 200, payload
+    scan = _wait(lambda: _scans(state))[0]
+    # Scans see the usual private URL on the local lab network.
+    assert f"--target=http://target.{project_id}.lab:80" in scan["argv"]
+    assert scan["network"] == f"strixlab-{project_id}"
+    # Every ssh call pins the confirmed key and logs in as the host's user.
+    ssh_calls = [c for c in docker.calls if c[0] == "ssh"]
+    assert ssh_calls
+    for call in ssh_calls:
+        assert "StrictHostKeyChecking=yes" in call and "HostKeyAlias=strixlab-vps" in call
+        assert f"UserKnownHostsFile={known_hosts}" in call
+        assert call[-7:-1] == ["-p", "2222", "-l", "strixlab", "--", "203.0.113.7"]
+    # The version and its compose file went to the host; compose runs there on them.
+    root = "/home/strixlab/strix-lab"
+    (tree_upload,) = [c for _, c, _ in sent if "tar -xf" in c]
+    assert f"{root}/trees/{project_id}/target-" in tree_upload
+    (_, _, compose_bytes) = next(x for x in sent if "cat >" in x[1])
+    assert str(state.data_dir) not in compose_bytes.decode()
+    up = next(c for c in docker.remote if "up" in c)
+    assert f"{root}/compose/{project_id}-target.json" in up
+    assert f"strixlab-{project_id}-remote" in docker.networks
+    # A relay on the local network answers for the app under its usual name.
+    create = next(c for c in docker.calls if c[:2] == ["docker", "create"])
+    assert create[create.index("--network-alias") + 1] == f"target.{project_id}.lab"
+    assert create[create.index("--network") + 1] == f"strixlab-{project_id}"
+    assert "0.0.0.0:80:10.9.0.2:80" in create
+    # The relay gets the tunnel-only key, never the one that runs Docker on the host.
+    (copy_key,) = [
+        c for c in docker.calls if c[:2] == ["docker", "cp"] and c[-1].endswith(":/lab/key")
+    ]
+    assert copy_key[2].endswith("id_ed25519_relay")
+    # The app was checked on the host itself, then through the relay.
+    assert any(c[:2] == ["docker", "run"] and "nc -z" in " ".join(c) for c in docker.remote)
+    assert len(docker.probes) >= 2
+    # A host in use cannot be removed.
+    status, payload = client.post("/api/lab/hosts/remove", {"name": "vps"})
+    assert status == 409 and "still use" in payload["error"]
 
 
 def test_watch_reviews_new_commits_and_chases_silent_fixes(

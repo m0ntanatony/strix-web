@@ -22,6 +22,7 @@ import {
   checkLabWatch,
   deployLab,
   fetchLabCompose,
+  fetchLabHosts,
   fetchLabDeployLog,
   fetchLabProject,
   fetchLabRefs,
@@ -35,6 +36,7 @@ import {
   type LabComposeCandidate,
   type LabDeployMode,
   type LabDeployment,
+  type LabHost,
   type LabDisk,
   type LabProject,
   type LabRef,
@@ -243,6 +245,13 @@ function SetupTab({ project, refs, reload }: { project: LabProject; refs: Refs |
       .join("\n")
   );
   const [autoTeardown, setAutoTeardown] = useState(project.deploy.auto_teardown !== false);
+  const [host, setHost] = useState(project.deploy.host ?? "");
+  const [hosts, setHosts] = useState<LabHost[]>([]);
+  useEffect(() => {
+    fetchLabHosts()
+      .then((d) => setHosts(d.hosts))
+      .catch(() => undefined);
+  }, []);
   const [candidates, setCandidates] = useState<LabComposeCandidate[] | null>(null);
   const [detecting, setDetecting] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -290,6 +299,7 @@ function SetupTab({ project, refs, reload }: { project: LabProject; refs: Refs |
         image: image || null,
         env,
         auto_teardown: autoTeardown,
+        host: host || null,
       },
     });
     setSaving(false);
@@ -418,6 +428,25 @@ function SetupTab({ project, refs, reload }: { project: LabProject; refs: Refs |
         {mode !== "none" && (
           <>
             <Field
+              label="Run on"
+              hint={
+                host
+                  ? "The app is built and runs on that host; scans reach it here at the same private URL."
+                  : "Add other machines under Lab → Lab hosts."
+              }
+            >
+              <select value={host} onChange={(e) => setHost(e.target.value)} className={inputClass}>
+                <option value="">This machine</option>
+                {hosts.map((h) => (
+                  <option key={h.name} value={h.name} disabled={!h.trusted || !!h.error}>
+                    {h.name} ({h.user}@{h.host})
+                    {!h.trusted ? " · key not confirmed" : h.error ? " · not usable" : ""}
+                  </option>
+                ))}
+                {host && !hosts.some((h) => h.name === host) && <option value={host}>{host} (removed)</option>}
+              </select>
+            </Field>
+            <Field
               label="Environment"
               hint="KEY=VALUE per line, for the compose file or the container (admin passwords, feature flags)."
             >
@@ -538,6 +567,7 @@ function DeploymentRow({
         </Badge>
         <span className="font-mono text-[12px] text-[#888]">{deployment.sha.slice(0, 12)}</span>
         {deployment.url && <span className="font-mono text-[12px] text-sky-300">{deployment.url}</span>}
+        {deployment.host && <Badge tone="purple">on {deployment.host}</Badge>}
         <span className="ml-auto flex gap-2">
           <SmallButton onClick={() => setShowLog((v) => !v)} icon={FileCode2}>
             {showLog ? "Hide log" : "Log"}
@@ -1153,7 +1183,7 @@ function ScanOptions({
   );
 }
 
-function Card({ title, icon: Icon, children }: { title: string; icon: typeof Bug; children: ReactNode }) {
+export function Card({ title, icon: Icon, children }: { title: string; icon: typeof Bug; children: ReactNode }) {
   return (
     <section className="space-y-4 rounded-xl border border-white/[0.08] bg-white/[0.02] p-4">
       <h2 className="flex items-center gap-2 text-sm font-medium text-white">
@@ -1164,7 +1194,7 @@ function Card({ title, icon: Icon, children }: { title: string; icon: typeof Bug
   );
 }
 
-function Field({
+export function Field({
   label,
   hint,
   className,
@@ -1184,7 +1214,7 @@ function Field({
   );
 }
 
-function SmallButton({
+export function SmallButton({
   onClick,
   children,
   icon: Icon,

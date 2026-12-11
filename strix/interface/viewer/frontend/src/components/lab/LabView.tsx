@@ -5,6 +5,7 @@ import { inputClass } from "@/components/web/LaunchScanView";
 import { cn } from "@/lib/utils";
 import { useUrlParam } from "@/lib/urlState";
 import LabProjectView from "./LabProject";
+import LabHostsPanel from "./LabHosts";
 
 /**
  * The research lab: open-source projects the operator hunts 0-days and
@@ -150,6 +151,8 @@ function ProjectList({ onOpen }: { onOpen: (id: string) => void }) {
           <ProjectCard key={p.id} project={p} onOpen={() => onOpen(p.id)} />
         ))}
       </div>
+
+      <LabHostsPanel />
     </div>
   );
 }
@@ -189,7 +192,9 @@ function ProjectCard({ project, onOpen }: { project: LabProjectSummary; onOpen: 
         )}
         <Badge tone={project.deploy_mode === "none" ? "neutral" : "sky"}>
           <Server className="h-3 w-3" />
-          {project.deploy_mode === "none" ? "source only" : `${project.deploy_mode}${up ? ` · ${up} up` : ""}`}
+          {project.deploy_mode === "none"
+            ? "source only"
+            : `${project.deploy_mode}${project.host ? ` on ${project.host}` : ""}${up ? ` · ${up} up` : ""}`}
         </Badge>
         {project.watch.enabled && (
           <Badge tone="emerald">

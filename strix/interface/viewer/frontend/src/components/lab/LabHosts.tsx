@@ -1,0 +1,248 @@
+import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { AlertTriangle, Check, Copy, Cpu, Loader2, Plus, RefreshCw, Server, ShieldCheck, Trash2 } from "lucide-react";
+import { addLabHost, fetchLabHosts, labHostAction, type LabHost } from "@/data/serverSource";
+import { inputClass } from "@/components/web/LaunchScanView";
+import { cn } from "@/lib/utils";
+import { Badge, formatBytes } from "./LabView";
+import { Card, Field, SmallButton } from "./LabProject";
+
+/**
+ * Other machines the lab can run apps on, over SSH. The lab logs in with its
+ * own key; the operator confirms each host's key fingerprint once, and every
+ * connection after that checks it.
+ */
+export default function LabHostsPanel() {
+  const [hosts, setHosts] = useState<LabHost[] | null>(null);
+  const [keys, setKeys] = useState({ main: "", relay: "" });
+  const [users, setUsers] = useState<Record<string, string[]>>({});
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [adding, setAdding] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      const data = await fetchLabHosts();
+      setHosts(data.hosts);
+      setKeys({ main: data.public_key, relay: data.relay_public_key });
+      setUsers(data.users);
+      setLoadError(null);
+    } catch {
+      setLoadError("Could not load the lab hosts.");
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  return (
+    <Card title="Lab hosts" icon={Server}>
+      <p className="max-w-3xl text-[13px] text-[#888]">
+        Run a project&apos;s app on another Linux machine with Docker, chosen per project in Setup. Scans still run
+        here and reach the app at the same private URL, through an SSH tunnel. A host with KVM can later run Windows
+        targets.
+      </p>
+      {loadError && <p className="text-[13px] text-red-400">{loadError}</p>}
+
+      {(hosts ?? []).map((h) => (
+        <HostRow key={h.name} host={h} users={users[h.name] ?? []} reload={load} />
+      ))}
+
+      {adding || (hosts && hosts.length === 0) ? (
+        <AddHost keys={keys} onDone={() => { setAdding(false); void load(); }} onCancel={hosts?.length ? () => setAdding(false) : undefined} />
+      ) : (
+        <SmallButton icon={Plus} onClick={() => setAdding(true)}>
+          Add a host
+        </SmallButton>
+      )}
+    </Card>
+  );
+}
+
+function setupCommands(keys: { main: string; relay: string }, user: string): string {
+  const u = user || "strixlab";
+  return [
+    `# On the host, as root (Debian/Ubuntu with Docker installed):`,
+    `useradd -m -s /bin/bash ${u}`,
+    `usermod -aG docker ${u}            # Docker access is root-equivalent: use a machine meant for this`,
+    `getent group kvm >/dev/null && usermod -aG kvm ${u}`,
+    `install -d -m 700 -o ${u} -g ${u} ~${u}/.ssh`,
+    `# The lab's key (runs Docker) and the relays' key (tunnels only):`,
+    `echo '${keys.main}' >> ~${u}/.ssh/authorized_keys`,
+    `echo 'command="/bin/false",restrict,port-forwarding ${keys.relay}' >> ~${u}/.ssh/authorized_keys`,
+    `chown ${u}: ~${u}/.ssh/authorized_keys && chmod 600 ~${u}/.ssh/authorized_keys`,
+    `sshd -T | grep -i allowtcpforwarding   # must say yes or local`,
+  ].join("\n");
+}
+
+function AddHost({
+  keys,
+  onDone,
+  onCancel,
+}: {
+  keys: { main: string; relay: string };
+  onDone: () => void;
+  onCancel?: () => void;
+}) {
+  const [name, setName] = useState("");
+  const [user, setUser] = useState("strixlab");
+  const [address, setAddress] = useState("");
+  const [port, setPort] = useState("22");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  const commands = setupCommands(keys, user.trim());
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    const res = await addLabHost({ name: name.trim(), user: user.trim(), host: address.trim(), port: Number(port) || 22 });
+    setBusy(false);
+    if (!res.ok) setError(res.error);
+    else onDone();
+  };
+
+  return (
+    <form onSubmit={submit} className="space-y-3 rounded-lg border border-white/[0.08] p-3">
+      <div className="space-y-1">
+        <div className="flex items-center gap-2 text-[12px] font-medium text-[#aaa]">
+          1. Let the lab log in
+          <button
+            type="button"
+            onClick={() => {
+              void navigator.clipboard.writeText(commands).then(() => {
+                setCopied(true);
+                window.setTimeout(() => setCopied(false), 1500);
+              });
+            }}
+            className="ml-auto inline-flex items-center gap-1 text-[11px] text-[#888] hover:text-white"
+          >
+            {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />} {copied ? "Copied" : "Copy"}
+          </button>
+        </div>
+        <pre className="overflow-x-auto whitespace-pre rounded-md bg-black/40 p-2 font-mono text-[11px] leading-relaxed text-[#bbb]">
+          {commands}
+        </pre>
+      </div>
+      <div className="text-[12px] font-medium text-[#aaa]">2. Add it</div>
+      <div className="grid gap-2 sm:grid-cols-[1fr_1fr_2fr_90px]">
+        <Field label="Name">
+          <input value={name} onChange={(e) => setName(e.target.value.toLowerCase())} className={inputClass} placeholder="vps" />
+        </Field>
+        <Field label="User">
+          <input value={user} onChange={(e) => setUser(e.target.value)} className={inputClass} />
+        </Field>
+        <Field label="Address">
+          <input value={address} onChange={(e) => setAddress(e.target.value)} className={inputClass} placeholder="203.0.113.7" />
+        </Field>
+        <Field label="SSH port">
+          <input value={port} onChange={(e) => setPort(e.target.value)} className={inputClass} />
+        </Field>
+      </div>
+      <div className="flex items-center gap-2">
+        <button
+          type="submit"
+          disabled={busy || !name.trim() || !address.trim()}
+          className="inline-flex items-center gap-2 rounded-lg bg-white px-4 py-2 text-sm font-medium text-black hover:opacity-90 disabled:opacity-40"
+        >
+          {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />} Add and read its keys
+        </button>
+        {onCancel && (
+          <button type="button" onClick={onCancel} className="text-sm text-[#888] hover:text-white">
+            Cancel
+          </button>
+        )}
+        {error && <span className="text-[13px] text-red-400">{error}</span>}
+      </div>
+    </form>
+  );
+}
+
+function HostRow({ host, users, reload }: { host: LabHost; users: string[]; reload: () => Promise<void> }) {
+  const [busy, setBusy] = useState<"trust" | "check" | "remove" | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const caps = host.caps;
+
+  const act = async (action: "trust" | "check" | "remove") => {
+    if (action === "remove" && !window.confirm(`Remove the lab host ${host.name}?`)) return;
+    setBusy(action);
+    const res = await labHostAction(action, host.name);
+    setBusy(null);
+    setError(res.ok ? null : res.error);
+    await reload();
+  };
+
+  return (
+    <div className="space-y-2 rounded-lg border border-white/[0.08] p-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-sm font-medium text-white">{host.name}</span>
+        <span className="font-mono text-[12px] text-[#888]">
+          {host.user}@{host.host}
+          {host.port !== 22 ? `:${host.port}` : ""}
+        </span>
+        {!host.trusted ? (
+          <Badge tone="amber">
+            <AlertTriangle className="h-3 w-3" /> key not confirmed
+          </Badge>
+        ) : host.error ? (
+          <Badge tone="red">
+            <AlertTriangle className="h-3 w-3" /> not usable
+          </Badge>
+        ) : caps ? (
+          <Badge tone="emerald">
+            <ShieldCheck className="h-3 w-3" /> ready
+          </Badge>
+        ) : null}
+        <span className="ml-auto flex gap-2">
+          {host.trusted && (
+            <SmallButton icon={RefreshCw} busy={busy === "check"} disabled={busy !== null} onClick={() => void act("check")}>
+              Check
+            </SmallButton>
+          )}
+          <SmallButton tone="danger" icon={Trash2} busy={busy === "remove"} disabled={busy !== null} onClick={() => void act("remove")}>
+            Remove
+          </SmallButton>
+        </span>
+      </div>
+
+      {!host.trusted && (
+        <div className="space-y-2 rounded-md border border-amber-500/20 bg-amber-500/[0.04] p-2 text-[12px] text-[#ccc]">
+          <p>
+            Compare these with the host&apos;s own keys before confirming (on the host:{" "}
+            <code className="font-mono text-[11px]">for k in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf $k; done</code>
+            ):
+          </p>
+          <ul className="space-y-0.5 font-mono text-[11px] text-[#bbb]">
+            {host.fingerprints.map((f) => (
+              <li key={f}>{f}</li>
+            ))}
+          </ul>
+          <SmallButton icon={ShieldCheck} busy={busy === "trust"} disabled={busy !== null} onClick={() => void act("trust")}>
+            They match: trust and connect
+          </SmallButton>
+        </div>
+      )}
+
+      {host.trusted && caps && (
+        <div className="flex flex-wrap gap-1.5 text-[11px]">
+          <Badge tone={caps.docker ? "neutral" : "red"}>Docker {caps.docker ?? "missing"}</Badge>
+          <Badge tone={caps.compose ? "neutral" : "red"}>compose {caps.compose ?? "missing"}</Badge>
+          {caps.cpus != null && (
+            <Badge tone="neutral">
+              <Cpu className="h-3 w-3" /> {caps.cpus} CPUs
+            </Badge>
+          )}
+          {caps.mem_gb != null && <Badge tone="neutral">{caps.mem_gb} GB RAM</Badge>}
+          {caps.free_bytes != null && <Badge tone="neutral">{formatBytes(caps.free_bytes)} free</Badge>}
+          <Badge tone={caps.kvm ? "emerald" : "neutral"}>
+            {caps.kvm ? "KVM: Windows VMs possible" : caps.kvm_device ? "KVM: no access for this user" : "no KVM"}
+          </Badge>
+          {host.checked_at && <span className="self-center text-[#666]">checked {new Date(host.checked_at).toLocaleString()}</span>}
+        </div>
+      )}
+      {host.error && <p className="text-[12px] text-red-400">{host.error}</p>}
+      {users.length > 0 && <p className={cn("text-[12px] text-[#888]")}>Used by {users.join(", ")}</p>}
+      {error && <p className="text-[12px] text-red-400">{error}</p>}
+    </div>
+  );
+}

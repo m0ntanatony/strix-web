@@ -24,6 +24,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import subprocess
 import threading
 import time
@@ -31,12 +32,19 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
-from strix.interface.web.lab_projects import LabError, now_iso, require_disk, valid_slot
+from strix.interface.web.lab_projects import (
+    LabError,
+    min_free_bytes,
+    now_iso,
+    require_disk,
+    valid_slot,
+)
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from strix.interface.web.lab_hosts import LabHosts
     from strix.interface.web.lab_projects import Projects
 
     # (argv, timeout, extra env, log file to stream to) -> (exit code, output)
@@ -64,6 +72,13 @@ _NON_HTTP_PORTS = frozenset(
      5432, 5672, 6379, 9042, 11211, 27017}
 )  # fmt: skip
 _HTTP_PORTS = (80, 8080, 3000, 8000, 5000, 8081, 8888, 9000)
+# The local end of an app running on another host: ssh port forwards on the
+# lab network under the app's alias.
+_RELAY_IMAGE = "strix-lab-relay:1"
+_RELAY_DOCKERFILE = (
+    "FROM alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc\n"
+    "RUN apk add --no-cache openssh-client && mkdir -m 700 /lab\n"
+)
 
 # Capabilities a normal application may ask for. Anything else (SYS_ADMIN,
 # SYS_PTRACE, SYS_MODULE, DAC_READ_SEARCH, BPF, ALL, ...) reaches the host.
@@ -91,8 +106,10 @@ class DeployRefusedError(LabError):
         super().__init__("The lab will not run this compose file: " + "; ".join(reasons))
 
 
-def network_name(project_id: str) -> str:
-    return f"strixlab-{project_id}"
+def network_name(project_id: str, host: str | None = None) -> str:
+    """The project's lab network; on a lab host the app's side has its own name,
+    so it never shares an alias with the relay if that host is this machine."""
+    return f"strixlab-{project_id}-remote" if host else f"strixlab-{project_id}"
 
 
 def compose_project(project_id: str, slot: str) -> str:
@@ -346,6 +363,17 @@ def pick_port(exposed: list[str]) -> int | None:
     return candidates[0] if candidates else None
 
 
+def rebase_paths(value: Any, old: str, new: str) -> Any:
+    """``value`` with every path under ``old`` moved under ``new`` (for another host)."""
+    if isinstance(value, dict):
+        return {k: rebase_paths(v, old, new) for k, v in value.items()}
+    if isinstance(value, list):
+        return [rebase_paths(v, old, new) for v in value]
+    if isinstance(value, str) and (value == old or value.startswith(old.rstrip("/") + "/")):
+        return new + value[len(old.rstrip("/")) :]
+    return value
+
+
 def image_compose(image: str, env: dict[str, str]) -> dict[str, Any]:
     """The compose document for a single published image."""
     return {"services": {"app": {"image": image, "environment": dict(env)}}}
@@ -393,9 +421,12 @@ def run_command(
 class Deployer:
     """Deploy, inspect and tear down project versions on the lab network."""
 
-    def __init__(self, projects: Projects, runner: Runner | None = None) -> None:
+    def __init__(
+        self, projects: Projects, runner: Runner | None = None, hosts: LabHosts | None = None
+    ) -> None:
         self.projects = projects
         self.run = runner or run_command
+        self.hosts = hosts
         self.logs_dir = projects.data_dir / ".web" / "lab" / "deploy"
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
@@ -406,6 +437,36 @@ class Deployer:
 
     def compose_path(self, project_id: str, slot: str) -> Path:
         return self.logs_dir / f"{project_id}-{slot}.compose.json"
+
+    # -- where commands run -----------------------------------------------------------
+
+    def on(self, host: str | None) -> Runner:
+        """A runner for ``host``: this machine, or a lab host over SSH."""
+        if not host:
+            return self.run
+        if self.hosts is None:
+            raise LabError("Lab hosts are not available.")
+        hosts = self.hosts
+
+        def remote(
+            argv: list[str], timeout: int, env: dict[str, str] | None, log: Path | None
+        ) -> tuple[int, str]:
+            del env  # compose files are rendered here; the host gets the finished document
+            return self.run(hosts.ssh_argv(host, shlex.join(argv)), timeout, None, log)
+
+        return remote
+
+    @staticmethod
+    def host_of(project: dict[str, Any]) -> str | None:
+        return (project.get("deploy") or {}).get("host") or None
+
+    def _deployed_host(self, project_id: str, slot: str) -> str | None:
+        project = self.projects.get(project_id) or {}
+        return ((project.get("deployments") or {}).get(slot) or {}).get("host") or None
+
+    @staticmethod
+    def relay_name(project_id: str, slot: str) -> str:
+        return f"strixlab-relay-{project_id}-{slot}"
 
     @staticmethod
     def port_for(project: dict[str, Any]) -> int:
@@ -427,14 +488,15 @@ class Deployer:
             return None
         return f"http://{alias_for(project['id'], slot)}:{self.port_for(project)}"
 
-    def image_ports(self, image: str, *, pull: bool) -> list[str] | None:
+    def image_ports(self, image: str, *, pull: bool, host: str | None = None) -> list[str] | None:
         """The ports ``image`` declares, pulling it first when asked; None if unreadable."""
+        run = self.on(host)
         argv = ["docker", "image", "inspect", "--format", "{{json .Config.ExposedPorts}}", image]
-        code, output = self.run(argv, _CMD_TIMEOUT, None, None)
+        code, output = run(argv, _CMD_TIMEOUT, None, None)
         if code != 0 and pull:
-            pulled, _ = self.run(["docker", "pull", "--quiet", image], _UP_TIMEOUT, None, None)
+            pulled, _ = run(["docker", "pull", "--quiet", image], _UP_TIMEOUT, None, None)
             if pulled == 0:
-                code, output = self.run(argv, _CMD_TIMEOUT, None, None)
+                code, output = run(argv, _CMD_TIMEOUT, None, None)
         if code != 0:
             return None
         try:
@@ -452,7 +514,10 @@ class Deployer:
             return None
         if deploy.get("detected_for") == image:
             return deploy.get("detected_port")
-        ports = self.image_ports(str(image), pull=pull)
+        try:
+            ports = self.image_ports(str(image), pull=pull, host=self.host_of(project))
+        except LabError:
+            return None
         if ports is None:
             return None
         port = pick_port(ports)
@@ -466,28 +531,65 @@ class Deployer:
         logger.info("lab: %s declares ports %s; using %s", image, ports, port)
         return port
 
-    def probe(self, project_id: str, url: str | None, seconds: int | None = None) -> str | None:
+    def probe(
+        self,
+        project_id: str,
+        url: str | None,
+        seconds: int | None = None,
+        *,
+        host: str | None = None,
+    ) -> str | None:
         """Wait for ``url`` to accept connections on the lab network.
 
-        Returns None once it does, else a sentence saying why not.
+        For an app on another host the check runs there first: the local
+        relay accepts connections whether or not the app behind it answers.
+        Returns None once it answers, else a sentence saying why not.
         """
         parts = urlsplit(url or "")
-        host = parts.hostname
-        if not host:
+        address = parts.hostname
+        if not address:
             return None
         port = parts.port or 80
         seconds = seconds or ready_timeout()
-        code, output = self.run(
-            ["docker", "run", "--rm", "--network", network_name(project_id),
-             "--label", "strix.lab=1", "--label", f"strix.lab.project={project_id}",
-             _PROBE_IMAGE, "sh", "-c", _PROBE_SCRIPT, "probe", host, str(port), str(seconds)],
-            seconds + _CMD_TIMEOUT, None, None,
-        )  # fmt: skip
-        if code == 0:
-            return None
-        if code in (1, 124):
-            return f"Nothing answered at {host}:{port} within {seconds}s."
-        return f"Could not run the readiness check: {output.strip()[-300:]}"
+        for where in [host, None] if host else [None]:
+            code, output = self.on(where)(
+                ["docker", "run", "--rm", "--network", network_name(project_id, where),
+                 "--label", "strix.lab=1", "--label", f"strix.lab.project={project_id}",
+                 _PROBE_IMAGE, "sh", "-c", _PROBE_SCRIPT, "probe", address, str(port),
+                 str(seconds)],
+                seconds + _CMD_TIMEOUT, None, None,
+            )  # fmt: skip
+            if code in (1, 124):
+                if host and not where:
+                    relay = self._relay_problem(project_id, address, host)
+                    if relay:
+                        return relay
+                on_host = f" on {where}" if where else (" through the relay" if host else "")
+                return f"Nothing answered at {address}:{port}{on_host} within {seconds}s."
+            if code != 0:
+                return f"Could not run the readiness check: {output.strip()[-300:]}"
+        if host:
+            # The relay accepts before it asks the host to connect; did the host agree?
+            time.sleep(1)
+            return self._relay_problem(project_id, address, host)
+        return None
+
+    def _relay_problem(self, project_id: str, alias: str, host: str) -> str | None:
+        logs = self._relay_logs(project_id, alias)
+        if "Permission denied" in logs:
+            return (
+                f"{host} refused the relay's key: add the relay line from Lab → Lab hosts "
+                '(command="/bin/false",restrict,port-forwarding ...) to the user\'s '
+                "authorized_keys."
+            )
+        if "administratively prohibited" in logs:
+            return (
+                f"{host} refuses SSH port forwarding: set AllowTcpForwarding to yes (or "
+                "local) in the host's sshd_config and restart sshd."
+            )
+        if "open failed" in logs:
+            return f"The relay could not reach the app on {host}: {logs.strip()[-200:]}"
+        return None
 
     def port_hint(self, project: dict[str, Any]) -> str:
         deploy = project.get("deploy") or {}
@@ -511,7 +613,17 @@ class Deployer:
             raise LabError("Invalid slot.")
         project = self.projects.require(project_id)
         current = (project.get("deployments") or {}).get(slot) or {}
-        if current.get("sha") == sha and current.get("state") in {"up", "deploying"}:
+        mode = (project.get("deploy") or {}).get("mode") or "none"
+        host = self.host_of(project) if mode != "none" else None
+        if host:
+            if self.hosts is None:
+                raise LabError("Lab hosts are not available.")
+            self.hosts.require_trusted(host)
+        if (
+            current.get("sha") == sha
+            and current.get("state") in {"up", "deploying"}
+            and (current.get("host") or None) == host
+        ):
             if wait:
                 self.wait_until_settled(project_id, slot)
             return self._deployment(project_id, slot)
@@ -528,6 +640,7 @@ class Deployer:
         entry: dict[str, Any] = {
             "slot": slot, "sha": sha, "tree": str(tree), "state": "deploying", "error": None,
             "url": self.url_for(project, slot), "notes": [], "started_at": now_iso(),
+            "host": host,
         }  # fmt: skip
         previous_tree = current.get("tree") if current.get("sha") != sha else None
         self._set(project_id, slot, entry)
@@ -535,7 +648,7 @@ class Deployer:
         log.write_text(f"=== {now_iso()} deploying {slot} at {sha[:12]}\n", encoding="utf-8")
         worker = threading.Thread(
             target=self._deploy_worker,
-            args=(project_id, slot, sha, tree, previous_tree),
+            args=(project_id, slot, sha, tree, previous_tree, current),
             name=f"lab-deploy-{project_id}-{slot}",
             daemon=True,
         )
@@ -544,8 +657,14 @@ class Deployer:
             worker.join()
         return self._deployment(project_id, slot)
 
-    def _deploy_worker(
-        self, project_id: str, slot: str, sha: str, tree: Path, previous_tree: str | None
+    def _deploy_worker(  # noqa: PLR0915
+        self,
+        project_id: str,
+        slot: str,
+        sha: str,
+        tree: Path,
+        previous_tree: str | None,
+        previous: dict[str, Any],
     ) -> None:
         log = self.log_path(project_id, slot)
         logger.info("lab: deploying %s/%s at %s", project_id, slot, sha[:12])
@@ -553,21 +672,29 @@ class Deployer:
             project = self.projects.require(project_id)
             mode = (project.get("deploy") or {}).get("mode") or "none"
             # A different commit in this slot replaces the old deployment.
-            self._compose_down(project_id, slot, log)
+            self._compose_down(project_id, slot, log, previous)
             if previous_tree:
                 self.projects.remove_tree(project_id, Path(previous_tree))
             if mode == "none":
                 self._update(project_id, slot, state="up", error=None)
                 return
-            require_disk(self.projects.data_dir, "build and start the app")
+            host = self._deployed_host(project_id, slot)
+            self._require_disk(host)
             self.ensure_network(project_id)
-            clean, notes = self.render(project, slot, tree)
+            if host:
+                self.ensure_network(project_id, host)
+            clean, notes = self.render(project, slot, tree, host)
             path = self.compose_path(project_id, slot)
             path.write_text(json.dumps(clean, indent=2), encoding="utf-8")
             self._update(project_id, slot, notes=notes)
-            code, _ = self.run(
-                ["docker", "compose", "-p", compose_project(project_id, slot), "-f", str(path),
-                 "--project-directory", str(tree), "up", "-d", "--build", "--remove-orphans"],
+            compose_file, project_dir = str(path), str(tree)
+            if host:
+                compose_file, project_dir = self._send(
+                    project_id, slot, sha, host, tree, clean, log
+                )
+            code, _ = self.on(host)(
+                ["docker", "compose", "-p", compose_project(project_id, slot), "-f", compose_file,
+                 "--project-directory", project_dir, "up", "-d", "--build", "--remove-orphans"],
                 _UP_TIMEOUT, None, log,
             )  # fmt: skip
             if code != 0:
@@ -577,14 +704,19 @@ class Deployer:
             project = self.projects.require(project_id)
             url = self.url_for(project, slot)
             self._update(project_id, slot, url=url)
+            if host:
+                self._start_relay(project_id, slot, host, project)
             seconds = ready_timeout()
             with log.open("a", encoding="utf-8") as handle:
                 handle.write(f"\n=== waiting up to {seconds}s for {url} to answer\n")
-            problem = self.probe(project_id, url, seconds)
+            problem = self.probe(project_id, url, seconds, host=host)
             if problem:
                 with log.open("a", encoding="utf-8") as handle:
                     handle.write("\n=== app logs\n" + self.app_logs(project_id, slot, 60))
-                raise LabError(f"{problem} {self.port_hint(project)}")
+                    if host:
+                        handle.write("\n=== relay logs\n" + self._relay_logs(project_id, slot))
+                hint = self.port_hint(project) if problem.startswith("Nothing answered") else ""
+                raise LabError(f"{problem} {hint}".strip())
             self._update(project_id, slot, state="up", error=None, up_at=now_iso())
         except LabError as exc:
             with log.open("a", encoding="utf-8") as handle:
@@ -597,8 +729,123 @@ class Deployer:
             with self._lock:
                 self._busy.discard((project_id, slot))
 
+    def _require_disk(self, host: str | None) -> None:
+        if not host or self.hosts is None:
+            require_disk(self.projects.data_dir, "build and start the app")
+            return
+        free = self.hosts.free_bytes(host)
+        if free is not None and free < min_free_bytes():
+            raise LabError(
+                f"{host} has {free / 1e9:.1f} GB free; the lab keeps "
+                f"{min_free_bytes() / 1e9:.0f} GB free there. Free some disk on the host."
+            )
+
+    def _send(
+        self,
+        project_id: str,
+        slot: str,
+        sha: str,
+        host: str,
+        tree: Path,
+        clean: dict[str, Any],
+        log: Path,
+    ) -> tuple[str, str]:
+        """Copy the version and its compose document to ``host``; their paths there."""
+        assert self.hosts is not None
+        root = self.hosts.remote_root(host)
+        remote_tree = f"{root}/trees/{project_id}/{slot}-{sha[:12]}"
+        remote_compose = f"{root}/compose/{project_id}-{slot}.json"
+        with log.open("a", encoding="utf-8") as handle:
+            handle.write(f"\n=== sending {slot} ({sha[:12]}) to {host}:{remote_tree}\n")
+        self._update(project_id, slot, remote_tree=remote_tree, remote_compose=remote_compose)
+        self.hosts.upload_tree(host, tree, remote_tree)
+        document = rebase_paths(clean, str(tree), remote_tree)
+        self.hosts.upload_file(host, json.dumps(document, indent=2).encode(), remote_compose)
+        return remote_compose, remote_tree
+
+    def _ensure_relay_image(self) -> None:
+        code, _ = self.run(["docker", "image", "inspect", _RELAY_IMAGE], _CMD_TIMEOUT, None, None)
+        if code == 0:
+            return
+        context = self.logs_dir.parent / "relay"
+        context.mkdir(parents=True, exist_ok=True)
+        (context / "Dockerfile").write_text(_RELAY_DOCKERFILE, encoding="utf-8")
+        code, output = self.run(
+            ["docker", "build", "--quiet", "-t", _RELAY_IMAGE, str(context)],
+            _UP_TIMEOUT, None, None,
+        )  # fmt: skip
+        if code != 0:
+            raise LabError(f"Could not build the relay image: {output.strip()[-300:]}")
+
+    def _start_relay(self, project_id: str, slot: str, host: str, project: dict[str, Any]) -> None:
+        """Forward the app's port from ``host`` onto the local lab network."""
+        assert self.hosts is not None
+        deploy = project.get("deploy") or {}
+        service = "app" if deploy.get("mode") == "image" else str(deploy.get("entry_service"))
+        remote = self.on(host)
+        compose = str(self._deployment(project_id, slot).get("remote_compose") or "")
+        code, output = remote(
+            ["docker", "compose", "-p", compose_project(project_id, slot), "-f", compose,
+             "ps", "-q", service],
+            _CMD_TIMEOUT, None, None,
+        )  # fmt: skip
+        container = (output.split() or [""])[0] if code == 0 else ""
+        if not container:
+            raise LabError(f"The {service} container is not running on {host}.")
+        code, output = remote(
+            ["docker", "inspect", "--format", "{{json .NetworkSettings.Networks}}", container],
+            _CMD_TIMEOUT, None, None,
+        )  # fmt: skip
+        try:
+            address = json.loads(output)[network_name(project_id, host)]["IPAddress"]
+        except (ValueError, KeyError, TypeError):
+            address = None
+        if code != 0 or not address:
+            raise LabError(f"Could not find the {service} container's address on {host}.")
+        port = self.port_for(project)
+        self._ensure_relay_image()
+        self.hosts.relay_public_key()  # made on first use
+        name = self.relay_name(project_id, slot)
+        self.run(["docker", "rm", "-f", name], _CMD_TIMEOUT, None, None)
+        code, output = self.run(
+            ["docker", "create", "--name", name, "--network", network_name(project_id),
+             "--network-alias", alias_for(project_id, slot), "--label", "strix.lab=1",
+             "--label", f"strix.lab.project={project_id}", "--restart", "unless-stopped",
+             _RELAY_IMAGE,
+             *self.hosts.relay_args(host, [f"0.0.0.0:{port}:{address}:{port}"])],
+            _CMD_TIMEOUT, None, None,
+        )  # fmt: skip
+        if code != 0:
+            raise LabError(f"Could not create the relay: {output.strip()[-300:]}")
+        for source, target in (
+            (self.hosts.relay_key_path, "/lab/key"),
+            (self.hosts.known_hosts_path, "/lab/known_hosts"),
+        ):
+            code, output = self.run(
+                ["docker", "cp", str(source), f"{name}:{target}"], _CMD_TIMEOUT, None, None
+            )
+            if code != 0:
+                raise LabError(f"Could not set up the relay: {output.strip()[-300:]}")
+        code, output = self.run(["docker", "start", name], _CMD_TIMEOUT, None, None)
+        if code != 0:
+            raise LabError(f"Could not start the relay: {output.strip()[-300:]}")
+
+    def _relay_logs(self, project_id: str, slot_or_alias: str) -> str:
+        slot = slot_or_alias.split(".", 1)[0]
+        # ssh reports on stderr, which the runner keeps only through a log file.
+        capture = self.logs_dir / f"{project_id}-{slot}.relay.log"
+        capture.write_bytes(b"")
+        self.run(
+            ["docker", "logs", "--tail", "20", self.relay_name(project_id, slot)],
+            _CMD_TIMEOUT, None, capture,
+        )  # fmt: skip
+        try:
+            return capture.read_text(encoding="utf-8", errors="replace")
+        finally:
+            capture.unlink(missing_ok=True)
+
     def render(
-        self, project: dict[str, Any], slot: str, tree: Path
+        self, project: dict[str, Any], slot: str, tree: Path, host: str | None = None
     ) -> tuple[dict[str, Any], list[str]]:
         """The project's compose document (or image), rendered and sanitized."""
         deploy = project.get("deploy") or {}
@@ -641,15 +888,16 @@ class Deployer:
             project_id=project["id"],
             slot=slot,
             entry_service=entry,
-            network=network_name(project["id"]),
+            network=network_name(project["id"], host),
         )
 
-    def ensure_network(self, project_id: str) -> None:
-        name = network_name(project_id)
-        code, _ = self.run(["docker", "network", "inspect", name], _CMD_TIMEOUT, None, None)
+    def ensure_network(self, project_id: str, host: str | None = None) -> None:
+        name = network_name(project_id, host)
+        run = self.on(host)
+        code, _ = run(["docker", "network", "inspect", name], _CMD_TIMEOUT, None, None)
         if code == 0:
             return
-        code, output = self.run(
+        code, output = run(
             ["docker", "network", "create", "--driver", "bridge", "--label", "strix.lab=1",
              "--label", f"strix.lab.project={project_id}", name],
             _CMD_TIMEOUT, None, None,
@@ -667,9 +915,10 @@ class Deployer:
                 raise LabError(f"The {slot} deployment is busy; try again in a moment.")
             self._busy.add((project_id, slot))
         self._update(project_id, slot, state="stopping")
+        host = current.get("host") or None
         try:
             log = self.log_path(project_id, slot)
-            self._compose_down(project_id, slot, log)
+            self._compose_down(project_id, slot, log, current)
             if not keep_tree and current.get("tree"):
                 self.projects.remove_tree(project_id, Path(current["tree"]))
         finally:
@@ -680,20 +929,56 @@ class Deployer:
             (p.get("deployments") or {}).pop(slot, None)
 
         project = self.projects.update(project_id, drop)
-        if not project.get("deployments"):
+        remaining = (project.get("deployments") or {}).values()
+        if not remaining:
             self.run(
                 ["docker", "network", "rm", network_name(project_id)], _CMD_TIMEOUT, None, None
             )
+        if host and not any((d.get("host") or None) == host for d in remaining):
+            with contextlib.suppress(LabError):
+                self.on(host)(
+                    ["docker", "network", "rm", network_name(project_id, host)],
+                    _CMD_TIMEOUT,
+                    None,
+                    None,
+                )
 
-    def _compose_down(self, project_id: str, slot: str, log: Path) -> None:
+    def _compose_down(
+        self, project_id: str, slot: str, log: Path, deployment: dict[str, Any]
+    ) -> None:
+        """Stop what ``deployment`` (the slot's record) brought up, wherever it runs."""
         path = self.compose_path(project_id, slot)
-        if not path.is_file():
-            return
-        self.run(
-            ["docker", "compose", "-p", compose_project(project_id, slot), "-f", str(path),
-             "down", "--volumes", "--rmi", "local", "--remove-orphans", "--timeout", "20"],
-            _UP_TIMEOUT, None, log,
-        )  # fmt: skip
+        host = deployment.get("host") or None
+        down = ["down", "--volumes", "--rmi", "local", "--remove-orphans", "--timeout", "20"]
+        if not host:
+            if path.is_file():
+                self.run(
+                    ["docker", "compose", "-p", compose_project(project_id, slot), "-f",
+                     str(path), *down],
+                    _UP_TIMEOUT, None, log,
+                )  # fmt: skip
+        else:
+            self.run(["docker", "rm", "-f", self.relay_name(project_id, slot)],
+                     _CMD_TIMEOUT, None, None)  # fmt: skip
+            try:
+                remote = self.on(host)
+                compose = deployment.get("remote_compose")
+                if compose:
+                    remote(
+                        ["docker", "compose", "-p", compose_project(project_id, slot), "-f",
+                         compose, *down],
+                        _UP_TIMEOUT, None, log,
+                    )  # fmt: skip
+                tree = deployment.get("remote_tree")
+                leftovers = [p for p in (compose, tree) if p]
+                if leftovers:
+                    remote(["rm", "-rf", "--", *leftovers], _CMD_TIMEOUT, None, log)
+                if tree:  # the project's folder, once its last version is gone
+                    remote(["find", str(tree).rsplit("/", 1)[0], "-maxdepth", "0", "-type", "d",
+                            "-empty", "-delete"], _CMD_TIMEOUT, None, log)  # fmt: skip
+            except LabError as exc:
+                with log.open("a", encoding="utf-8") as handle:
+                    handle.write(f"\n!! could not clean up on {host}: {exc}\n")
         with contextlib.suppress(FileNotFoundError):
             path.unlink()
 
@@ -701,7 +986,11 @@ class Deployer:
 
     def status(self, project_id: str, slot: str) -> list[dict[str, Any]]:
         """Containers of a deployment as ``docker compose ps`` reports them."""
-        code, output = self.run(
+        try:
+            run = self.on(self._deployed_host(project_id, slot))
+        except LabError:
+            return []
+        code, output = run(
             ["docker", "compose", "-p", compose_project(project_id, slot), "ps", "--all",
              "--format", "json"],
             _CMD_TIMEOUT, None, None,
@@ -758,8 +1047,15 @@ class Deployer:
         path = self.compose_path(project_id, slot)
         if not path.is_file():
             return ""
-        _, output = self.run(
-            ["docker", "compose", "-p", compose_project(project_id, slot), "-f", str(path),
+        deployment = self._deployment(project_id, slot) if self.projects.get(project_id) else {}
+        host = deployment.get("host") or None
+        compose = str(deployment.get("remote_compose") or "") if host else str(path)
+        try:
+            run = self.on(host)
+        except LabError as exc:
+            return str(exc)
+        _, output = run(
+            ["docker", "compose", "-p", compose_project(project_id, slot), "-f", compose,
              "logs", "--no-color", "--tail", str(max(1, min(tail, 2000)))],
             _CMD_TIMEOUT, None, None,
         )  # fmt: skip
@@ -806,5 +1102,6 @@ __all__ = [
     "network_name",
     "pick_port",
     "ready_timeout",
+    "rebase_paths",
     "sanitize_compose",
 ]

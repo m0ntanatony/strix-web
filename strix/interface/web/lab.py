@@ -25,7 +25,8 @@ from typing import TYPE_CHECKING, Any
 
 from strix.interface.web import lab_advisory
 from strix.interface.web.jobs import LaunchError, LaunchRequest
-from strix.interface.web.lab_deploy import Deployer, network_name
+from strix.interface.web.lab_deploy import Deployer, network_name, run_command
+from strix.interface.web.lab_hosts import LabHosts
 from strix.interface.web.lab_projects import LabError, Projects, same_repo
 
 
@@ -74,7 +75,8 @@ class Lab:
         self.data_dir = data_dir
         self.jobs = jobs
         self.projects = Projects(data_dir, allow_local_repos=allow_local_repos)
-        self.deployer = Deployer(self.projects, runner)
+        self.hosts = LabHosts(data_dir, runner or run_command)
+        self.deployer = Deployer(self.projects, runner, self.hosts)
         self.advisory_fetch = advisory_fetch
         jobs.preparer = self.prepare
         jobs.exit_hooks.append(self.on_scan_exit)
@@ -276,11 +278,13 @@ class Lab:
                 f"this scan was given {url}, but the {slot} app now runs at "
                 f"{deployment.get('url')} (its port changed). Launch a new scan."
             )
-        problem = self.deployer.probe(project_id, url, _PREPARE_PROBE_SECONDS)
+        problem = self.deployer.probe(
+            project_id, url, _PREPARE_PROBE_SECONDS, host=deployment.get("host") or None
+        )
         if problem:
             project = self.projects.require(project_id)
-            raise LabError(f"the {slot} app does not answer. {problem} "
-                           f"{self.deployer.port_hint(project)}")  # fmt: skip
+            hint = self.deployer.port_hint(project) if problem.startswith("Nothing") else ""
+            raise LabError(f"the {slot} app does not answer. {problem} {hint}".strip())
 
     def on_scan_exit(self, name: str) -> None:
         """Free what a finished run used, unless another run still needs it.

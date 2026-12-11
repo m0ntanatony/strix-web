@@ -656,6 +656,11 @@ def _clean_deploy(body: dict[str, Any]) -> dict[str, Any]:
         out["env"] = parse_env(body.get("env"))
     if "auto_teardown" in body:
         out["auto_teardown"] = bool(body.get("auto_teardown"))
+    if "host" in body:
+        host = str(body.get("host") or "").strip() or None
+        if host and not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", host):
+            raise LabError("Invalid host name.")
+        out["host"] = host
     return out
 
 

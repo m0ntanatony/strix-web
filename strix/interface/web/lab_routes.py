@@ -39,6 +39,7 @@ def _project_summary(lab: Lab, project: dict[str, Any]) -> dict[str, Any]:
         "error": project.get("error"),
         "default_branch": project.get("default_branch"),
         "deploy_mode": (project.get("deploy") or {}).get("mode"),
+        "host": (project.get("deploy") or {}).get("host"),
         "deployments": {
             slot: {k: d.get(k) for k in ("state", "sha", "url", "error")}
             for slot, d in (project.get("deployments") or {}).items()
@@ -84,6 +85,38 @@ def _disk(lab: Lab) -> dict[str, Any]:
     return {"free": disk_free(lab.data_dir), "minimum": min_free_bytes()}
 
 
+def _host_users(lab: Lab) -> dict[str, list[str]]:
+    """Project names that deploy to, or still run on, each host."""
+    users: dict[str, list[str]] = {}
+    for project in lab.projects.all():
+        names = {(project.get("deploy") or {}).get("host")}
+        names |= {d.get("host") for d in (project.get("deployments") or {}).values()}
+        for name in names - {None, ""}:
+            users.setdefault(str(name), []).append(str(project.get("name") or project["id"]))
+    return users
+
+
+def _host_post(lab: Lab, path: str, body: dict[str, Any]) -> Response:
+    if path == "/api/lab/hosts/add":
+        return HTTPStatus.OK, {"ok": True, "host": lab.hosts.add(body)}
+    name = str(body.get("name") or "")
+    lab.hosts.require(name)
+    if path == "/api/lab/hosts/trust":
+        return HTTPStatus.OK, {"ok": True, "host": lab.hosts.trust(name)}
+    if path == "/api/lab/hosts/check":
+        return HTTPStatus.OK, {"ok": True, "host": lab.hosts.check(name)}
+    if path == "/api/lab/hosts/remove":
+        users = _host_users(lab).get(name)
+        if users:
+            return HTTPStatus.CONFLICT, {
+                "error": f"{', '.join(users)} still use{'s' if len(users) == 1 else ''} this "
+                "host. Pick another host in their Setup and tear down what runs there first."
+            }
+        lab.hosts.remove(name)
+        return HTTPStatus.OK, {"ok": True}
+    return HTTPStatus.NOT_FOUND, {"error": "unknown endpoint"}
+
+
 def handle_get(lab: Lab, path: str, query: dict[str, list[str]]) -> Response:
     def arg(name: str) -> str:
         return (query.get(name) or [""])[0]
@@ -92,6 +125,13 @@ def handle_get(lab: Lab, path: str, query: dict[str, list[str]]) -> Response:
         if path == "/api/lab":
             projects = [_project_summary(lab, p) for p in lab.projects.all()]
             return HTTPStatus.OK, {"projects": projects, "disk": _disk(lab)}
+        if path == "/api/lab/hosts":
+            return HTTPStatus.OK, {
+                "hosts": lab.hosts.all(),
+                "public_key": lab.hosts.public_key(),
+                "relay_public_key": lab.hosts.relay_public_key(),
+                "users": _host_users(lab),
+            }
         project_id = arg("id")
         project = lab.projects.require(project_id)
         if path == "/api/lab/project":
@@ -132,9 +172,15 @@ def handle_post(lab: Lab, watcher: Watcher, path: str, body: dict[str, Any]) -> 
             return HTTPStatus.OK, {"ok": True, "project": lab.projects.create(body)}
         if path == "/api/lab/advisory":
             return HTTPStatus.OK, lab.resolve_advisory(str(body.get("query") or ""))
+        if path.startswith("/api/lab/hosts/"):
+            return _host_post(lab, path, body)
         project_id = str(body.get("id") or "")
         lab.projects.require(project_id)
         if path == "/api/lab/projects/update":
+            deploy_body = body.get("deploy")
+            host = deploy_body.get("host") if isinstance(deploy_body, dict) else None
+            if host:
+                lab.hosts.require_trusted(str(host))
             project = lab.projects.set_config(project_id, body)
             deploy = project.get("deploy") or {}
             if deploy.get("mode") == "image" and not deploy.get("port"):
