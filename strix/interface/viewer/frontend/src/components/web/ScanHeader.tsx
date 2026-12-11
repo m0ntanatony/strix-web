@@ -54,44 +54,103 @@ export function ScanHeader({
   const lab = info?.job?.lab;
   // A scan with no title of its own is named after its target: don't repeat it.
   const shownTargets = targets[0] === title ? targets.slice(1) : targets;
+  const notice =
+    info?.stop_reason ??
+    (info?.stale
+      ? {
+          title: "The scan process is gone",
+          detail: "The server or container may have restarted. Resume it to continue where it stopped.",
+        }
+      : null);
   return (
-    <header className="space-y-3">
-      <div className="flex items-start gap-3">
-        <div className="min-w-0 flex-1">
-          <div className="flex min-w-0 items-center gap-2.5">
-            <span className={cn("h-2 w-2 flex-shrink-0 rounded-full", stateDot(info, finished, status))} aria-hidden="true" />
-            <EditableTitle run={run} title={title} onChanged={onChanged} />
-          </div>
-          <p className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 pl-[18px] text-xs text-[#777]">
-            {shownTargets.length > 0 && (
-              <span className="max-w-[28rem] truncate font-mono text-[#999]" title={shownTargets.join("\n")}>
-                {shownTargets.slice(0, 2).join(", ")}
-                {shownTargets.length > 2 ? ` +${shownTargets.length - 2}` : ""}
-              </span>
-            )}
-            {facts.map((f, i) => (
-              <span key={f} className="flex items-center gap-2 capitalize">
-                {(i > 0 || shownTargets.length > 0) && <span className="text-[#3a3a3a]">·</span>}
-                {f}
-              </span>
-            ))}
-            {lab && <LabChip lab={lab} preparing={info?.job?.state === "preparing"} />}
-          </p>
+    <header className="flex flex-wrap items-center gap-x-5 gap-y-2 border-b border-[#1f1f1f] pb-3">
+      <div className="min-w-0 flex-1 basis-[18rem]">
+        <div className="flex min-w-0 items-center gap-2">
+          <StateMark info={info} finished={finished} status={status} notice={notice} />
+          <EditableTitle run={run} title={title} onChanged={onChanged} />
         </div>
+        <p className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 pl-6 text-xs text-[#777]">
+          {shownTargets.length > 0 && (
+            <span className="max-w-[28rem] truncate font-mono text-[#999]" title={shownTargets.join("\n")}>
+              {shownTargets.slice(0, 2).join(", ")}
+              {shownTargets.length > 2 ? ` +${shownTargets.length - 2}` : ""}
+            </span>
+          )}
+          {facts.map((f, i) => (
+            <span key={f} className="flex items-center gap-2 capitalize">
+              {(i > 0 || shownTargets.length > 0) && <span className="text-[#3a3a3a]">·</span>}
+              {f}
+            </span>
+          ))}
+          {lab && <LabChip lab={lab} preparing={info?.job?.state === "preparing"} />}
+        </p>
+      </div>
+      <div className="ml-auto flex flex-shrink-0 items-center gap-3">
+        {tabs}
         <RunActions run={run} info={info} finished={finished} onChanged={onChanged} onDeleted={onDeleted} onOpenRun={onOpenRun} />
       </div>
-      {info?.stop_reason ? (
-        <StopLine reason={info.stop_reason} />
-      ) : info?.stale ? (
-        <StopLine
-          reason={{
-            title: "The scan process is gone",
-            detail: "The server or container may have restarted. Resume it to continue where it stopped.",
-          }}
-        />
-      ) : null}
-      {tabs}
     </header>
+  );
+}
+
+/**
+ * The scan's state before its name: a dot, or a warning icon when it stopped
+ * for a reason; hovering (or clicking) the icon shows why.
+ */
+function StateMark({
+  info,
+  finished,
+  status,
+  notice,
+}: {
+  info: RunWebInfo | null;
+  finished: boolean;
+  status: string | null;
+  notice: { title: string; detail: string } | null;
+}) {
+  const [open, setOpen] = useState(false);
+  const [pinned, setPinned] = useState(false);
+  if (!notice) {
+    return (
+      <span className="flex h-4 w-4 flex-shrink-0 items-center justify-center" aria-hidden="true">
+        <span className={cn("h-2 w-2 rounded-full", stateDot(info, finished, status))} />
+      </span>
+    );
+  }
+  const failed = /^(failed|error)$/i.test(info?.status ?? status ?? "");
+  const recurring = /turn limit|Spending limit|stalled/.test(notice.title);
+  const shown = open || pinned;
+  return (
+    <span className="relative flex-shrink-0" onMouseEnter={() => setOpen(true)} onMouseLeave={() => setOpen(false)}>
+      <button
+        onClick={() => setPinned((p) => !p)}
+        onBlur={() => setPinned(false)}
+        aria-label={notice.title}
+        aria-expanded={shown}
+        className={cn(
+          "flex h-4 w-4 items-center justify-center rounded-full",
+          failed ? "text-red-400" : "text-amber-400"
+        )}
+      >
+        <CircleAlert className="h-4 w-4" />
+      </button>
+      {shown && (
+        <span
+          role="tooltip"
+          className="absolute left-0 top-6 z-50 block w-[26rem] max-w-[80vw] rounded-lg border border-[#2a2a2a] bg-[#0a0a0a] p-3 text-xs leading-relaxed shadow-2xl"
+        >
+          <span className={cn("block font-medium", failed ? "text-red-300" : "text-amber-200")}>{notice.title}</span>
+          {notice.detail && <span className="mt-1 block text-[#aaa]">{notice.detail}</span>}
+          {recurring && (
+            <span className="mt-2 block text-[#777]">
+              Turn and spending allowances cover one run of the process, so resuming gives the scan a full
+              allowance again and it stops on reaching that one too. Raise the limit to get past it, rather than
+              resuming repeatedly.
+            </span>
+          )}
+        </span>
+      )}
+    </span>
   );
 }
 
@@ -193,32 +252,7 @@ function LabChip({
   );
 }
 
-function StopLine({ reason }: { reason: { title: string; detail: string } }) {
-  const [open, setOpen] = useState(false);
-  const recurring = /turn limit|Spending limit|stalled/.test(reason.title);
-  return (
-    <div className="rounded-lg border border-amber-500/20 bg-amber-500/[0.05] px-3 py-1.5 text-xs">
-      <button
-        onClick={() => setOpen((o) => !o)}
-        aria-expanded={open}
-        className="flex w-full min-w-0 items-center gap-2 text-left"
-      >
-        <CircleAlert className="h-3.5 w-3.5 flex-shrink-0 text-amber-400" aria-hidden="true" />
-        <span className="flex-shrink-0 font-medium text-amber-200">{reason.title}</span>
-        {reason.detail && <span className={cn("min-w-0 text-[#999]", !open && "truncate")}>{reason.detail}</span>}
-      </button>
-      {open && recurring && (
-        <p className="mt-1 pl-[22px] leading-relaxed text-[#888]">
-          Turn and spending allowances cover one run of the process, so resuming gives the scan a full
-          allowance again and it stops on reaching that one too. Raise the limit to get past it, rather than
-          resuming repeatedly.
-        </p>
-      )}
-    </div>
-  );
-}
-
-/** Underline tabs: small, with counts as quiet badges. */
+/** Compact segmented tabs, sized to sit beside the scan's actions. */
 export function ScanTabs<T extends string>({
   tabs,
   active,
@@ -229,7 +263,7 @@ export function ScanTabs<T extends string>({
   onSelect: (id: T) => void;
 }) {
   return (
-    <nav role="tablist" className="flex gap-1 border-b border-[#1f1f1f]">
+    <nav role="tablist" className="flex h-7 items-center gap-0.5 rounded-lg border border-[#262626] bg-[#0a0a0a] p-0.5">
       {tabs.map((t) => {
         const on = t.id === active;
         return (
@@ -239,22 +273,15 @@ export function ScanTabs<T extends string>({
             aria-selected={on}
             onClick={() => onSelect(t.id)}
             className={cn(
-              "relative -mb-px flex items-center gap-1.5 border-b-2 px-2.5 pb-2 pt-1 text-[13px] font-medium transition-colors",
-              on ? "border-white text-white" : "border-transparent text-[#777] hover:text-[#ddd]"
+              "flex h-full items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors",
+              on ? "bg-white/[0.1] text-white" : "text-[#888] hover:bg-white/[0.04] hover:text-[#ddd]"
             )}
           >
+            {t.live && <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" aria-label="live" />}
             {t.label}
             {t.count != null && t.count > 0 && (
-              <span
-                className={cn(
-                  "rounded-full px-1.5 text-[10.5px] leading-4 tabular-nums",
-                  on ? "bg-white/[0.14] text-white" : "bg-white/[0.06] text-[#999]"
-                )}
-              >
-                {t.count}
-              </span>
+              <span className={cn("text-[10.5px] tabular-nums", on ? "text-[#bbb]" : "text-[#666]")}>{t.count}</span>
             )}
-            {t.live && <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" aria-label="live" />}
           </button>
         );
       })}
