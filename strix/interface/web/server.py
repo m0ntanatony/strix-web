@@ -49,6 +49,8 @@ from strix.interface.web.lab import Lab
 from strix.interface.web.lab_watch import Watcher
 from strix.interface.web.runcache import Encoded, EncodedCache, FileCache
 from strix.interface.web.transcripts import TranscriptCache
+from strix.interface.web.updater import ScansActive, UpdateError, Updater
+from strix.interface.web.versions import VersionService, build_info_path
 
 
 if TYPE_CHECKING:
@@ -96,6 +98,10 @@ class WebState:
         self.transcripts = TranscriptCache()
         self.files = FileCache()
         self._encoded = EncodedCache()
+        # Settings -> Version: what runs here, what is newer, and the updater.
+        # ``cli`` starts the periodic check.
+        self.versions = VersionService(data_dir)
+        self.updater = Updater(data_dir, jobs, self.versions)
 
     # -- run helpers -----------------------------------------------------------
 
@@ -239,7 +245,19 @@ class WebState:
             "count": len(runs),
             "runs": runs,
             "pending": self.jobs.pending_jobs(),
+            "update_available": self.update_available(),
         }
+
+    def update_available(self) -> bool:
+        """For the sidebar's dot: re-judged only when a check or the build changed."""
+        paths = [self.versions.dir / "status.json", build_info_path()]
+        return bool(self.files.get(("update",), paths, self.versions.update_available))
+
+    def version_payload(self, *, log: bool = False) -> dict[str, Any]:
+        payload = {**self.versions.status(), "updater": self.updater.status()}
+        if log:
+            payload["log"] = self.updater.log()
+        return payload
 
 
 # Smaller bodies are not worth compressing.
@@ -343,6 +361,33 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 self.send_header(key, value)
             self.end_headers()
             self.wfile.write(body)
+
+        def _version_action(self, path: str, body: dict[str, Any]) -> None:
+            if path == "/api/version/check":
+                state.versions.check()
+            elif path == "/api/version/config":
+                values = body.get("values")
+                if not isinstance(values, dict):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "values must be an object"})
+                    return
+                try:
+                    state.versions.save_config(values)
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+            elif path == "/api/version/update":
+                try:
+                    state.updater.start(stop_scans=body.get("stop_scans") is True)
+                except ScansActive as exc:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": str(exc), "scans": exc.names})
+                    return
+                except UpdateError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+            else:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                return
+            self._send_json(HTTPStatus.OK, state.version_payload(log=True))
 
         def _timing(self) -> None:
             """How long the server took, for measuring a deployment from outside."""
@@ -469,6 +514,9 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.OK, state.runs_payload())
             elif path == "/api/settings":
                 self._send_json(HTTPStatus.OK, settings_store.describe())
+            elif path == "/api/version":
+                log = (query.get("log") or [""])[0] == "1"
+                self._send_json(HTTPStatus.OK, state.version_payload(log=log))
             elif path == "/api/mcp":
                 self._send_json(HTTPStatus.OK, extensions.describe_mcp())
             elif path == "/api/skills":
@@ -589,6 +637,8 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                     return
                 result = settings_store.update(values)
                 self._send_json(HTTPStatus.OK if result["ok"] else HTTPStatus.BAD_REQUEST, result)
+            elif path.startswith("/api/version/"):
+                self._version_action(path, body)
             elif path == "/api/mcp":
                 result = extensions.save_mcp(body.get("servers"))
                 self._send_json(HTTPStatus.OK if result["ok"] else HTTPStatus.BAD_REQUEST, result)

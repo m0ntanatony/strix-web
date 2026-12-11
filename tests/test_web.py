@@ -19,7 +19,7 @@ from strix.config import loader
 from strix.core.agents import AgentCoordinator
 from strix.interface.scan_setup import _requested_run_name
 from strix.interface.web import scope as scope_module
-from strix.interface.web import settings_store, transcripts
+from strix.interface.web import settings_store, transcripts, versions
 from strix.interface.web.auth import WebAuth, hash_password
 from strix.interface.web.control import (
     ControlUnavailableError,
@@ -1339,3 +1339,39 @@ def test_the_bundle_is_served_gzipped(web: tuple[Client, WebState]) -> None:
     assert headers["Content-Encoding"] == "gzip"
     assert gzip.decompress(body) == assets[0].read_bytes()
     assert "immutable" in headers["Cache-Control"]
+
+
+def test_version_endpoints(web: tuple[Client, WebState], monkeypatch: pytest.MonkeyPatch) -> None:
+    client, state = web
+    client.login()
+    monkeypatch.setattr(state.versions, "_remote_head", lambda *_: "b" * 40)
+
+    def offline(*_: Any, **__: Any) -> bytes:
+        raise versions.CheckError("offline")
+
+    monkeypatch.setattr(state.versions, "_get", offline)
+    _, payload = client.get("/api/version")
+    assert payload["running"]["engine_version"]
+    assert payload["config"]["mode"] == "check"
+    assert payload["updater"]["available"] is False  # not in a compose container here
+    assert "token" not in json.dumps(payload["config"]).replace("token_set", "")
+
+    status, saved = client.post(
+        "/api/version/config", {"values": {"repo": "someone/strix-web", "token": "ghp_" + "y" * 36}}
+    )
+    assert status == 200
+    assert saved["config"]["repo"] == "https://github.com/someone/strix-web"
+    assert saved["config"]["token_set"] is True
+    assert "ghp_" not in json.dumps(saved)
+    status, _ = client.post("/api/version/config", {"values": {"mode": "always"}})
+    assert status == 400
+
+    status, checked = client.post("/api/version/check", {})
+    assert status == 200
+    assert checked["web"]["head"] == "b" * 40
+    _, runs = client.get("/api/runs")
+    assert "update_available" in runs
+
+    status, refused = client.post("/api/version/update", {})
+    assert status == 400
+    assert refused["error"]

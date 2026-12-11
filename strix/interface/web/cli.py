@@ -117,6 +117,9 @@ def run_web(argv: list[str]) -> int:  # noqa: PLR0915
     )
     httpd = create_server(state, args.host, args.port)
     state.watcher.start()
+    # Version checks (Settings -> Version) and the optional install-when-idle.
+    state.versions.on_tick = state.updater.maybe_auto
+    state.versions.start()
 
     stop = threading.Event()
 
@@ -143,6 +146,7 @@ def run_web(argv: list[str]) -> int:  # noqa: PLR0915
     stop.wait()
     console.print("\n[dim]Stopping web UI; interrupting scans it started...[/]")
     state.watcher.stop()
+    state.versions.stop()
     jobs.shutdown()
     httpd.shutdown()
     httpd.server_close()

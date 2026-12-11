@@ -271,6 +271,12 @@ export default function WebSidebar({
           )}
         >
           <Settings className="h-4 w-4" /> Settings
+          {runs?.update_available && (
+            <span className="ml-auto flex items-center gap-1.5 text-[11px] text-sky-300" title="A newer strix web version is available (Settings → Version)">
+              <span className="h-1.5 w-1.5 rounded-full bg-sky-400" aria-hidden="true" />
+              Update
+            </span>
+          )}
         </button>
         <div className="flex items-center gap-2 px-3 py-2">
           <span className="flex h-5 w-5 items-center justify-center rounded-full bg-gradient-to-br from-emerald-400 to-cyan-500 text-[9px] font-semibold text-white">

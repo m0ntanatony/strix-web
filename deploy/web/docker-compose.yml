@@ -1,7 +1,12 @@
 # Permanent Strix web UI.
 #
 #   cp deploy/web/.env.example deploy/web/.env   # set STRIX_WEB_PASSWORD, STRIX_DATA_DIR
-#   docker compose -f deploy/web/docker-compose.yml up -d --build
+#   STRIX_WEB_COMMIT=$(git rev-parse HEAD) STRIX_WEB_REPO=$(git remote get-url origin) \
+#     docker compose -f deploy/web/docker-compose.yml up -d --build
+#
+# The two variables record what the image is built from (Settings -> Version).
+# After this first deploy, Settings -> Version -> "Update now" pulls the newest
+# commit into this checkout and rebuilds the container by itself.
 #
 # Then open http://<host>:8420 (or put a TLS reverse proxy in front).
 services:
@@ -9,6 +14,9 @@ services:
     build:
       context: ../..
       dockerfile: deploy/web/Dockerfile
+      args:
+        STRIX_WEB_COMMIT: ${STRIX_WEB_COMMIT:-unknown}
+        STRIX_WEB_REPO: ${STRIX_WEB_REPO:-}
     image: strix-web:latest
     container_name: strix-web
     restart: unless-stopped

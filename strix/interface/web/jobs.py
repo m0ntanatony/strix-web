@@ -321,6 +321,10 @@ class JobManager:
         title = job.get("title") or (job.get("request") or {}).get("title")
         return str(title) if title else None
 
+    def active_jobs(self) -> list[str]:
+        """Names of the web-launched scans still running (or being prepared)."""
+        return [p.stem for p in self.jobs_dir.glob("*.json") if self.is_active(p.stem)]
+
     def pending_jobs(self) -> list[dict[str, Any]]:
         """Web-launched jobs whose run directory does not exist yet (or never will)."""
         out = []

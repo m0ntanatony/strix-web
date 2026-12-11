@@ -298,6 +298,8 @@ export interface RunsPayload {
   runs: RunListEntry[];
   /** Web UI only: launched scans that have not written run.json (yet). */
   pending?: PendingJob[];
+  /** Web UI only: a newer strix web commit is available (Settings -> Version). */
+  update_available?: boolean;
 }
 
 export interface AuthStatus {
@@ -342,6 +344,7 @@ export async function fetchRuns(): Promise<RunsPayload> {
       count: typeof obj?.count === "number" ? obj.count : 0,
       runs: Array.isArray(obj?.runs) ? (obj.runs as RunListEntry[]) : [],
       pending: Array.isArray(obj?.pending) ? (obj.pending as PendingJob[]) : [],
+      update_available: obj?.update_available === true,
     };
   });
 }
@@ -591,6 +594,78 @@ export async function saveSettings(
     ok: data.ok === true,
     errors: (data.errors as Record<string, string> | undefined) ?? {},
   };
+}
+
+// -- Settings -> Version ---------------------------------------------------------
+
+export interface VersionCommit {
+  sha: string;
+  title: string;
+  date?: string | null;
+}
+
+export interface VersionStatus {
+  running: {
+    commit: string | null;
+    repo: string | null;
+    built_at?: string | null;
+    engine_version: string;
+    sandbox_image: string;
+    source?: string;
+  };
+  config: { mode: "off" | "check" | "auto"; repo: string | null; branch: string; token_set: boolean };
+  checked_at: string | null;
+  errors: string[];
+  web: {
+    repo?: string;
+    branch?: string;
+    head?: string;
+    relation?: "ahead" | "behind" | "diverged" | "identical" | null;
+    ahead_by?: number;
+    commits?: VersionCommit[];
+    engine_version?: string;
+    update_available?: boolean;
+  };
+  engine: {
+    latest?: string;
+    latest_version?: string;
+    published_at?: string | null;
+    url?: string | null;
+    in_repo?: boolean;
+    update_available?: boolean;
+  };
+  updater: {
+    available: boolean;
+    reason?: string;
+    checkout?: string;
+    busy: boolean;
+    last: {
+      state: "running" | "ok" | "failed" | "lost";
+      step?: string;
+      reason?: string;
+      from?: string | null;
+      to?: string;
+      target?: string;
+      started_at?: string;
+      finished_at?: string;
+      error?: string;
+      stopped_scans?: string[];
+    } | null;
+  };
+  log?: string;
+}
+
+export async function fetchVersion(withLog = false): Promise<VersionStatus> {
+  return (await getJson("/api/version" + (withLog ? "?log=1" : ""))) as VersionStatus;
+}
+
+/** POST a Settings -> Version action; on success the answer is the new status. */
+export async function versionAction(
+  action: "check" | "config" | "update",
+  body: Record<string, unknown> = {}
+): Promise<{ ok: boolean; status: number; data: VersionStatus & { error?: string; scans?: string[] } }> {
+  const res = await postJson(`/api/version/${action}`, body);
+  return { ...res, data: res.data as unknown as VersionStatus & { error?: string; scans?: string[] } };
 }
 
 export type DownloadFormat = "pdf" | "md" | "json" | "sarif";

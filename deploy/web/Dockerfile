@@ -1,7 +1,12 @@
 # Strix web UI (`strix web`): a long-running, password-protected console that
 # launches and controls headless scans. Build from the repository root:
 #
-#   docker build -f deploy/web/Dockerfile -t strix-web .
+#   docker build -f deploy/web/Dockerfile -t strix-web \
+#     --build-arg STRIX_WEB_COMMIT=$(git rev-parse HEAD) \
+#     --build-arg STRIX_WEB_REPO=$(git remote get-url origin) .
+#
+# The two build args tell Settings -> Version what this image was built from;
+# the UI's "Update now" sets them itself.
 #
 # Scans start sandbox containers through the host Docker daemon, so the
 # container needs the Docker socket, host networking and the data directory
@@ -47,6 +52,12 @@ ENV PATH=/app/.venv/bin:$PATH \
     STRIX_WEB_HOST=0.0.0.0 \
     STRIX_WEB_PORT=8420 \
     STRIX_NO_UPDATE_CHECK=1
+
+# Last, so a new commit rebuilds only this layer: what the image was built from.
+ARG STRIX_WEB_COMMIT=unknown
+ARG STRIX_WEB_REPO=
+RUN python -m strix.interface.web.versions --write-build-info /app/BUILD_INFO.json \
+        "$STRIX_WEB_COMMIT" "$STRIX_WEB_REPO"
 
 EXPOSE 8420
 ENTRYPOINT ["/usr/bin/tini", "--"]
