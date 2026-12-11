@@ -62,6 +62,7 @@ from strix.core.inputs import (
 from strix.core.paths import run_dir_for, runtime_state_dir
 from strix.core.sessions import open_agent_session
 from strix.report.state import get_global_report_state
+from strix.report.traffic_recorder import TrafficRecorder
 from strix.runtime import session_manager
 from strix.telemetry import set_scan_phase
 from strix.telemetry.logging import set_scan_id, setup_scan_logging
@@ -482,6 +483,7 @@ async def run_strix_scan(
 
     sessions_to_close: list[SQLiteSession] = []
     mcp_registry: McpRegistry | None = None
+    traffic_recorder: TrafficRecorder | None = None
 
     try:
         targets = scan_config.get("targets") or []
@@ -719,6 +721,14 @@ async def run_strix_scan(
             SUBAGENT_TURN_LIMITS_KEY: dict(subagent_turn_limits or {}),
         }
 
+        # Copy Caido's traffic into the run directory as the scan goes, so it
+        # outlives the sandbox (the web UI's Traffic tab and findings' evidence).
+        traffic_state = get_global_report_state()
+        if bundle.get("caido_client") is not None and traffic_state is not None:
+            traffic_recorder = TrafficRecorder(bundle["caido_client"], traffic_state.get_run_dir())
+            traffic_recorder.start()
+        context["traffic"] = traffic_recorder
+
         root_session = open_agent_session(root_id, agents_db)
         sessions_to_close.append(root_session)
         await coordinator.attach_runtime(root_id, session=root_session, model=resolved_model)
@@ -843,6 +853,9 @@ async def run_strix_scan(
                 await mcp_registry.close()
         with contextlib.suppress(Exception):
             await coordinator._maybe_snapshot()
+        if traffic_recorder is not None:
+            with contextlib.suppress(Exception):
+                await traffic_recorder.stop()
         if cleanup_on_exit:
             logger.info("Tearing down sandbox session for scan %s", scan_id)
             await session_manager.cleanup(scan_id)

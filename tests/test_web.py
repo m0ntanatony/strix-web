@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import gzip
+import io
 import json
 import sys
 import threading
@@ -14,6 +16,7 @@ from http.cookiejar import CookieJar
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from pypdf import PdfReader
 
 from strix.config import loader
 from strix.core.agents import AgentCoordinator
@@ -32,6 +35,7 @@ from strix.interface.web.control import (
 from strix.interface.web.jobs import JobManager, LaunchError, LaunchRequest
 from strix.interface.web.scope import build_instructions, heuristic_parse, normalize
 from strix.interface.web.server import WebState, serve_in_thread
+from strix.report.traffic import TrafficStore
 
 
 if TYPE_CHECKING:
@@ -1404,3 +1408,115 @@ def test_version_endpoints(web: tuple[Client, WebState], monkeypatch: pytest.Mon
     status, refused = client.post("/api/version/update", {})
     assert status == 400
     assert refused["error"]
+
+
+def test_traffic_tab_links_findings_and_report_evidence(web: tuple[Client, WebState]) -> None:
+    client, state = web
+    client.login()
+    run_dir = _make_run(state.data_dir, "traffic-run")
+    store = TrafficStore(run_dir)
+    session = store.new_session()
+    store.save(
+        session,
+        [
+            {
+                "id": i,
+                "created_at": "2026-12-11T10:00:00+00:00",
+                "method": "POST" if i == 2 else "GET",
+                "tls": False,
+                "host": "app.test",
+                "port": 80,
+                "path": f"/p{i}",
+                "query": "",
+                "req_raw": f"GET /p{i} HTTP/1.1\r\nHost: app.test\r\n\r\n".encode(),
+                "status": 200,
+                "resp_len": 2,
+                "resp_raw": b"HTTP/1.1 200 OK\r\n\r\n<script>alert(1)</script>",
+            }
+            for i in (1, 2, 3)
+        ],
+    )
+    store.close()
+    (run_dir / "evidence").mkdir()
+    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+    (run_dir / "evidence" / "v1-1.png").write_bytes(png)
+    findings = [
+        {
+            "id": "v1",
+            "title": "XSS",
+            "severity": "high",
+            "http_exchange_ids": ["2"],
+            "traffic_session": session,
+            "screenshots": [{"file": "v1-1.png", "caption": "alert", "source": "/workspace/a.png"}],
+        }
+    ]
+    (run_dir / "vulnerabilities.json").write_text(json.dumps(findings))
+
+    status, listing = client.get("/api/traffic?run=traffic-run")
+    assert status == 200
+    assert [i["ref"] for i in listing["items"]] == ["1:3", "1:2", "1:1"]
+    assert listing["items"][1]["findings"] == [{"id": "v1", "title": "XSS", "severity": "high"}]
+    assert client.get("/api/traffic?run=traffic-run&method=POST")[1]["total"] == 1
+    assert client.get("/api/traffic?run=traffic-run&finding=v1")[1]["total"] == 1
+    status, item = client.get("/api/traffic/item?run=traffic-run&ref=1:2")
+    assert (status, item["response"]["body"]) == (200, "<script>alert(1)</script>")
+    assert client.get("/api/traffic/item?run=traffic-run&ref=9:9")[0] == 404
+    status, raw, headers = client.request("/api/traffic/raw?run=traffic-run&ref=1:2&part=response")
+    assert (status, raw) == (200, b"HTTP/1.1 200 OK\r\n\r\n<script>alert(1)</script>")
+    assert headers["Content-Type"] == "application/octet-stream"
+    assert "attachment" in headers["Content-Disposition"]
+
+    # The operator links one more request and drops the agent's.
+    assert (
+        client.post(
+            "/api/issues/traffic", {"run": "traffic-run", "id": "v1", "ref": "1:3", "linked": True}
+        )[0]
+        == 200
+    )
+    assert (
+        client.post(
+            "/api/issues/traffic", {"run": "traffic-run", "id": "v1", "ref": "1:2", "linked": False}
+        )[0]
+        == 200
+    )
+    assert (
+        client.post("/api/issues/traffic", {"run": "traffic-run", "id": "nope", "ref": "1:3"})[0]
+        == 400
+    )
+    finding = client.get("/api/vulnerabilities?run=traffic-run")[1][0]
+    assert finding["traffic_refs"] == ["1:3"]
+    change = finding["web"]["activity"][-1]["changes"]["http_evidence"]
+    assert change == ["POST http://app.test/p2 (#2)", None]
+
+    # Screenshots: served as images only, uploaded, removed.
+    status, body, headers = client.request("/api/evidence?run=traffic-run&file=v1-1.png")
+    assert (status, body, headers["Content-Type"]) == (200, png, "image/png")
+    assert headers["X-Content-Type-Options"] == "nosniff"
+    assert client.get("/api/evidence?run=traffic-run&file=../run.json")[0] == 404
+    status, up = client.post(
+        "/api/issues/screenshot-upload",
+        {"run": "traffic-run", "id": "v1", "data": base64.b64encode(png).decode(), "caption": "x"},
+    )
+    assert status == 200, up
+    bad = base64.b64encode(b"<svg onload=alert(1)>").decode()
+    assert (
+        client.post(
+            "/api/issues/screenshot-upload", {"run": "traffic-run", "id": "v1", "data": bad}
+        )[0]
+        == 400
+    )
+    assert (
+        client.post(
+            "/api/issues/screenshot-remove", {"run": "traffic-run", "id": "v1", "file": "v1-1.png"}
+        )[0]
+        == 200
+    )
+    shots = client.get("/api/vulnerabilities?run=traffic-run")[1][0]["screenshots"]
+    assert [s["file"] for s in shots] == [up["screenshot"]["file"]]
+
+    # The PDF carries the linked request.
+    status, pdf, _ = client.request("/api/report/download?run=traffic-run&format=pdf")
+    assert status == 200
+    text = "".join(page.extract_text() for page in PdfReader(io.BytesIO(pdf)).pages)
+    assert "HTTP EVIDENCE" in text
+    assert "/p3" in text

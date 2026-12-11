@@ -75,6 +75,7 @@ import { ActivityView } from "@/components/web/activity/ActivityView";
 const LaunchScanView = lazy(() => import("@/components/web/LaunchScanView"));
 const SettingsView = lazy(() => import("@/components/web/SettingsView"));
 const LabView = lazy(() => import("@/components/lab/LabView"));
+const TrafficView = lazy(() => import("@/components/web/TrafficView"));
 
 function ViewLoading() {
   return <p className="py-10 text-center text-sm text-[#666]">Loading…</p>;
@@ -93,7 +94,9 @@ export type View =
   | "launch"
   | "settings"
   | "lab"
-  | "log";
+  | "log"
+  // Web UI: the scan's recorded HTTP traffic.
+  | "traffic";
 
 /** Views that do not render the active run's data. */
 const STANDALONE_VIEWS: ReadonlySet<View> = new Set(["history", "email", "feedback", "launch", "settings", "lab", "log"]);
@@ -120,6 +123,7 @@ function settled(raw: Record<string, unknown>, finished: boolean): boolean {
 
 const VIEWS: ReadonlySet<string> = new Set<View>([
   "overview", "issues", "agents", "activity", "history", "email", "feedback", "launch", "settings", "lab", "log",
+  "traffic",
 ]);
 
 /** Where the web UI's address bar says to be, so a reload lands back there. */
@@ -450,6 +454,7 @@ export default function App() {
     if (view !== "lab") Object.assign(params, { project: null, labtab: null });
     if (view !== "settings") params.tab = null;
     if (view !== "activity") Object.assign(params, { agents: null, agent: null });
+    if (view !== "traffic") Object.assign(params, { req: null, tmethod: null, tstatus: null, thost: null, tfinding: null });
     // Only the operator's own moves are history entries; the view a run
     // opens on by default just replaces the address.
     const moved =
@@ -793,6 +798,20 @@ export default function App() {
               <div key={web ? `${view}:${selectedId ?? ""}` : "upstream"} className={web ? "animate-view-in" : "contents"}>
               {view === "log" && web && shownRunName ? (
                 <ScanLogView run={shownRunName} embedded />
+              ) : view === "traffic" && web && shownRunName ? (
+                <Suspense fallback={<p className="py-10 text-center text-sm text-[#666]">Loading…</p>}>
+                  <TrafficView
+                    run={shownRunName}
+                    live={!!webInfo?.active && !run.finished}
+                    findings={run.vulnerabilities}
+                    onOpenFinding={(id) => {
+                      navigatedRef.current = true;
+                      setSelectedId(id);
+                      userSetView("issues");
+                    }}
+                    onFindingsChanged={() => setReloadKey((k) => k + 1)}
+                  />
+                </Suspense>
               ) : web && (view === "activity" || view === "agents") ? (
                 <ActivityView
                   run={run}
@@ -1542,6 +1561,7 @@ function WorkspaceTabs({
         { id: "activity", label: "Activity", count: agents > 1 ? agents : undefined, live },
         { id: "overview", label: "Overview" },
         { id: "issues", label: "Issues", count: issues },
+        { id: "traffic", label: "Traffic" },
         ...(hasLog ? [{ id: "log" as View, label: "Log" }] : []),
       ];
   const active: View = view === "agents" ? "activity" : view;

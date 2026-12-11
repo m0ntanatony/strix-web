@@ -63,6 +63,8 @@ _MAX_TEXT = 50_000
 _MAX_TAGS = 30
 _TAG = re.compile(r"[a-z0-9][a-z0-9._:+-]{0,39}")
 _MAX_ACTIVITY = 500
+_MAX_LINKS = 50
+_MAX_SHOTS = 20
 # How much of a rewritten section the history keeps, each side of the diff.
 _MAX_LOGGED_TEXT = 20_000
 
@@ -94,10 +96,12 @@ def read_overlay(data_dir: Path, run: str) -> dict[str, Any]:
     edits = data.get("edits")
     hidden = data.get("hidden")
     activity = data.get("activity")
+    evidence = data.get("evidence")
     return {
         "edits": edits if isinstance(edits, dict) else {},
         "hidden": [h for h in hidden if isinstance(h, str)] if isinstance(hidden, list) else [],
         "activity": activity if isinstance(activity, dict) else {},
+        "evidence": evidence if isinstance(evidence, dict) else {},
     }
 
 
@@ -139,6 +143,7 @@ def apply_overlay(
         edit = edits.get(fid)
         fields = {k: v for k, v in (edit or {}).items() if k in EDITABLE}
         merged = {**finding, **fields}
+        _merge_evidence(merged, (overlay.get("evidence") or {}).get(fid))
         merged["web"] = {
             "edited": bool(fields),
             "hidden": is_hidden,
@@ -149,6 +154,86 @@ def apply_overlay(
         }
         out.append(merged)
     return out
+
+
+def _merge_evidence(finding: dict[str, Any], own: Any) -> None:
+    """Apply the operator's screenshot and traffic changes on top of the scan's.
+
+    Kept as additions and removals rather than a replacement list, so evidence an
+    agent attaches after the operator's change still shows.
+    """
+    if not isinstance(own, dict):
+        return
+    shots = [s for s in finding.get("screenshots") or [] if isinstance(s, dict)]
+    removed = set(own.get("shots_removed") or [])
+    shots = [s for s in shots if s.get("file") not in removed]
+    shots.extend(s for s in own.get("shots_added") or [] if s.get("file") not in removed)
+    finding["screenshots"] = shots
+    finding["traffic_added"] = list(own.get("traffic_added") or [])
+    finding["traffic_removed"] = list(own.get("traffic_removed") or [])
+
+
+def _evidence(overlay: dict[str, Any], issue_id: str) -> dict[str, list[Any]]:
+    entry: dict[str, list[Any]] = overlay.setdefault("evidence", {}).setdefault(issue_id, {})
+    for key in ("shots_added", "shots_removed", "traffic_added", "traffic_removed"):
+        entry.setdefault(key, [])
+    return entry
+
+
+def link_traffic(
+    data_dir: Path, run: str, issue_id: str, ref: str, *, linked: bool, label: str = ""
+) -> None:
+    """Link one recorded exchange to a finding as evidence, or unlink it."""
+    from strix.report.traffic import parse_ref  # noqa: PLC0415
+
+    if not issue_id or len(issue_id) > 128 or parse_ref(ref) is None:
+        raise IssueError("Invalid finding or request.")
+    overlay = read_overlay(data_dir, run)
+    entry = _evidence(overlay, issue_id)
+    added, removed = entry["traffic_added"], entry["traffic_removed"]
+    if linked:
+        if ref in removed:
+            removed.remove(ref)
+        if ref not in added:
+            if len(added) >= _MAX_LINKS:
+                raise IssueError(f"At most {_MAX_LINKS} linked requests.")
+            added.append(ref)
+    else:
+        if ref in added:
+            added.remove(ref)
+        if ref not in removed:
+            removed.append(ref)
+    label = " ".join(label.split())[:200] or ref
+    change = [None, label] if linked else [label, None]
+    _log(overlay, issue_id, {"kind": "edit", "changes": {"http_evidence": change}})
+    _write_overlay(data_dir, run, overlay)
+
+
+def add_screenshot(
+    data_dir: Path, run: str, issue_id: str, file_name: str, caption: str
+) -> dict[str, str]:
+    """Record an image the operator uploaded (already saved) as a finding's screenshot."""
+    overlay = read_overlay(data_dir, run)
+    entry = _evidence(overlay, issue_id)
+    if len(entry["shots_added"]) >= _MAX_SHOTS:
+        raise IssueError(f"At most {_MAX_SHOTS} added screenshots.")
+    shot = {"file": file_name, "caption": " ".join(caption.split())[:300], "source": "operator"}
+    entry["shots_added"].append(shot)
+    _log(overlay, issue_id, {"kind": "edit", "changes": {"screenshots": [None, file_name]}})
+    _write_overlay(data_dir, run, overlay)
+    return shot
+
+
+def remove_screenshot(data_dir: Path, run: str, issue_id: str, file_name: str) -> None:
+    if not issue_id or len(issue_id) > 128 or not file_name or len(file_name) > 200:
+        raise IssueError("Invalid finding or screenshot.")
+    overlay = read_overlay(data_dir, run)
+    entry = _evidence(overlay, issue_id)
+    entry["shots_added"] = [s for s in entry["shots_added"] if s.get("file") != file_name]
+    if file_name not in entry["shots_removed"]:
+        entry["shots_removed"].append(file_name)
+    _log(overlay, issue_id, {"kind": "edit", "changes": {"screenshots": [file_name, None]}})
+    _write_overlay(data_dir, run, overlay)
 
 
 _CHOICES = {
@@ -376,13 +461,16 @@ __all__ = [
     "TEXT_FIELDS",
     "IssueError",
     "add_comment",
+    "add_screenshot",
     "apply_overlay",
     "delete_comment",
     "find_issue",
     "follow_up_message",
+    "link_traffic",
     "log_follow_up",
     "mentions_strix",
     "read_overlay",
+    "remove_screenshot",
     "set_hidden",
     "update_issue",
 ]

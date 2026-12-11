@@ -166,6 +166,10 @@ export interface Vulnerability {
   tags?: string[];
   priority?: string | null;
   confidence?: string | null;
+  /** Web UI only: images attached by the agents or the operator. */
+  screenshots?: { file: string; caption?: string; source?: string }[];
+  /** Web UI only: recorded HTTP exchanges this finding cites ("<session>:<id>"). */
+  traffic_refs?: string[];
 }
 
 export interface VulnerabilityFilters {

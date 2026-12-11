@@ -18,6 +18,7 @@ from agents import RunContextWrapper, function_tool
 
 from strix.tools.nullish import clean_optional
 from strix.tools.proxy.tools import existing_request_ids
+from strix.tools.reporting import evidence as finding_evidence
 
 
 if TYPE_CHECKING:
@@ -467,6 +468,11 @@ def _collect_update_changes(  # noqa: PLR0912, PLR0915
     errors.extend(http_exchange_errors)
     if raw_http_exchange_ids is not None and not http_exchange_errors:
         changes["http_exchange_ids"] = http_exchange_ids or []
+        if isinstance(fields.get("traffic_session"), int):
+            changes["traffic_session"] = fields["traffic_session"]
+
+    if isinstance(fields.get("screenshots"), list):
+        changes["screenshots"] = fields["screenshots"]
 
     return changes, errors
 
@@ -1026,6 +1032,7 @@ async def create_vulnerability_report(
     confidence_rationale: str | None = None,
     fix_verification: str | None = None,
     fix_pr_body: str | None = None,
+    screenshots: list[Any] | None = None,
 ) -> str:
     """File a vulnerability report — one report per fully-verified finding.
 
@@ -1431,7 +1438,23 @@ async def create_vulnerability_report(
             fix (summary + rationale). Prose/markdown only — the code
             change itself belongs in ``code_locations``. Omit for
             black-box findings.
+        screenshots: Optional. Images in the sandbox that show the
+            vulnerability to a reader: the alert box, the other user's
+            data on screen, the admin page reached. Each item is a path
+            (``/workspace/.agent-browser-screenshots/xss.png``) or
+            ``{"path": ..., "caption": ...}``; PNG, JPEG, WebP or GIF, at
+            most 8, up to 8 MB each. Take them with ``agent-browser
+            screenshot`` while the proof is on screen. They are copied
+            into the report.
     """
+    shots, shot_errors = finding_evidence.normalize(screenshots)
+    loaded, load_errors = await finding_evidence.load(ctx, shots) if not shot_errors else ([], [])
+    if shot_errors or load_errors:
+        return json.dumps(
+            {"success": False, "error": "Validation failed", "errors": shot_errors + load_errors},
+            ensure_ascii=False,
+            default=str,
+        )
     (
         http_exchange_ids,
         http_exchange_errors,
@@ -1478,7 +1501,62 @@ async def create_vulnerability_report(
         agent_id=agent_id,
         agent_name=agent_name,
     )
+    if result.get("success"):
+        _attach_evidence(
+            str(result.get("report_id")),
+            loaded,
+            finding_evidence.traffic_session(ctx),
+            http_exchange_ids,
+        )
+        if loaded:
+            result["screenshots_attached"] = len(loaded)
     return json.dumps(_with_warning(result, http_exchange_warning), ensure_ascii=False, default=str)
+
+
+def _stored_screenshots(
+    report_id: str, loaded: list[dict[str, Any]]
+) -> list[dict[str, str]] | None:
+    """The report's screenshot list with ``loaded`` written and appended."""
+    from strix.report.state import get_global_report_state
+
+    report_state = get_global_report_state()
+    if report_state is None:
+        return None
+    report = next((r for r in report_state.vulnerability_reports if r.get("id") == report_id), None)
+    if report is None:
+        return None
+    existing = report.get("screenshots")
+    return finding_evidence.store(
+        report_state.get_run_dir(),
+        report_id,
+        loaded,
+        existing if isinstance(existing, list) else [],
+    )
+
+
+def _attach_evidence(
+    report_id: str,
+    loaded: list[dict[str, Any]],
+    session: int | None,
+    http_exchange_ids: list[str] | None,
+) -> None:
+    """Store a new report's screenshots and the traffic session its ids belong to."""
+    from strix.report.state import get_global_report_state
+
+    report_state = get_global_report_state()
+    if report_state is None:
+        return
+    report = next((r for r in report_state.vulnerability_reports if r.get("id") == report_id), None)
+    if report is None:
+        return
+    if loaded:
+        report["screenshots"] = finding_evidence.store(
+            report_state.get_run_dir(), report_id, loaded, []
+        )
+    if http_exchange_ids and session is not None:
+        report["traffic_session"] = session
+    if loaded or (http_exchange_ids and session is not None):
+        report_state.save_run_data()
 
 
 @function_tool(timeout=60, strict_mode=False)
@@ -1511,6 +1589,7 @@ async def update_vulnerability_report(
     fix_verification: str | None = None,
     fix_pr_body: str | None = None,
     contextual_cvss_reasoning: str | None = None,
+    screenshots: list[Any] | None = None,
 ) -> str:
     """Revise a vulnerability report that is already filed, keeping its id.
 
@@ -1587,7 +1666,18 @@ async def update_vulnerability_report(
         contextual_cvss_reasoning: Dependency findings only. What you
             observed in this codebase that justifies the contextual
             ``cvss_breakdown``.
+        screenshots: More images from the sandbox to add to the report,
+            in the same form as for ``create_vulnerability_report``. The
+            ones already attached stay.
     """
+    shots, shot_errors = finding_evidence.normalize(screenshots)
+    loaded, load_errors = await finding_evidence.load(ctx, shots) if not shot_errors else ([], [])
+    if shot_errors or load_errors:
+        return json.dumps(
+            {"success": False, "error": "Validation failed", "errors": shot_errors + load_errors},
+            ensure_ascii=False,
+            default=str,
+        )
     (
         http_exchange_ids,
         http_exchange_errors,
@@ -1604,7 +1694,7 @@ async def update_vulnerability_report(
             default=str,
         )
 
-    fields = {
+    fields: dict[str, Any] = {
         "title": title,
         "description": description,
         "impact": impact,
@@ -1631,6 +1721,10 @@ async def update_vulnerability_report(
         "fix_pr_body": fix_pr_body,
         "contextual_cvss_reasoning": contextual_cvss_reasoning,
     }
+    if loaded:
+        fields["screenshots"] = _stored_screenshots(report_id, loaded)
+    if http_exchange_ids is not None:
+        fields["traffic_session"] = finding_evidence.traffic_session(ctx)
     if http_exchange_warning and all(value is None for value in fields.values()):
         return json.dumps(
             {"success": False, "error": http_exchange_warning, "report_id": report_id},

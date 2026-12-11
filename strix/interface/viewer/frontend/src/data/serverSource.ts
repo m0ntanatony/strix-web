@@ -515,6 +515,113 @@ export async function renameScan(run: string, title: string): Promise<ActionResu
   return toResult(await postJson("/api/scans/rename", { run, title }), "rename_failed");
 }
 
+// -- Traffic (the scan's recorded HTTP exchanges) -------------------------------
+
+export interface TrafficSummary {
+  ref: string;
+  session: number;
+  id: number;
+  created_at: string | null;
+  method: string | null;
+  host: string;
+  port: number | null;
+  tls: boolean;
+  path: string;
+  query: string;
+  url: string;
+  status: number | null;
+  resp_len: number | null;
+  req_len: number | null;
+  roundtrip_ms: number | null;
+  findings: { id: string; title: string; severity: string }[];
+}
+
+export interface TrafficMessage {
+  present: boolean;
+  /** 0 whole, 1 cut at the size limit, 2 not kept (the traffic file was full). */
+  cut: number;
+  size?: number;
+  head?: string;
+  body?: string;
+  body_size?: number;
+  binary?: boolean;
+}
+
+export interface TrafficExchange extends TrafficSummary {
+  request: TrafficMessage;
+  response: TrafficMessage;
+}
+
+export interface TrafficList {
+  items: TrafficSummary[];
+  total: number;
+  sessions: { session: number; started_at: string }[];
+  hosts: string[];
+  recorded: boolean;
+}
+
+export interface TrafficQuery {
+  q?: string;
+  method?: string;
+  status?: string;
+  host?: string;
+  finding?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export async function fetchTraffic(run: string, query: TrafficQuery = {}): Promise<TrafficList> {
+  const params = new URLSearchParams({ run });
+  for (const [key, value] of Object.entries(query)) {
+    if (value !== undefined && value !== "") params.set(key, String(value));
+  }
+  return getJsonOnce(`/api/traffic?${params}`, (raw) => raw as TrafficList);
+}
+
+export async function fetchTrafficItem(run: string, ref: string): Promise<TrafficExchange> {
+  const params = new URLSearchParams({ run, ref });
+  return (await getJson(`/api/traffic/item?${params}`)) as TrafficExchange;
+}
+
+export function trafficRawUrl(run: string, ref: string, part: "request" | "response"): string {
+  return `/api/traffic/raw?${new URLSearchParams({ run, ref, part })}`;
+}
+
+export function evidenceUrl(run: string, file: string): string {
+  return `/api/evidence?${new URLSearchParams({ run, file })}`;
+}
+
+export async function linkTraffic(
+  run: string,
+  issueId: string,
+  ref: string,
+  linked: boolean
+): Promise<ActionResult> {
+  return toResult(await postJson("/api/issues/traffic", { run, id: issueId, ref, linked }), "link_failed");
+}
+
+export async function uploadScreenshot(
+  run: string,
+  issueId: string,
+  file: Blob,
+  caption: string
+): Promise<ActionResult> {
+  const data = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(",", 2)[1] ?? "");
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+  return toResult(
+    await postJson("/api/issues/screenshot-upload", { run, id: issueId, data, caption }),
+    "upload_failed"
+  );
+}
+
+export async function removeScreenshot(run: string, issueId: string, file: string): Promise<ActionResult> {
+  return toResult(await postJson("/api/issues/screenshot-remove", { run, id: issueId, file }), "remove_failed");
+}
+
 export async function deleteScan(run: string): Promise<ActionResult> {
   return toResult(await postJson("/api/scans/delete", { run }), "delete_failed");
 }

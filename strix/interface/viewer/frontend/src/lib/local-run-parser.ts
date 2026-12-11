@@ -237,6 +237,14 @@ function parseOneVulnerability(
     tags: Array.isArray(raw.tags) ? (raw.tags.filter((t) => typeof t === "string") as string[]) : [],
     priority: asStringOrNull(raw.priority),
     confidence: asStringOrNull(raw.confidence),
+    screenshots: Array.isArray(raw.screenshots)
+      ? (raw.screenshots.filter(
+          (s) => s && typeof s === "object" && typeof (s as { file?: unknown }).file === "string"
+        ) as Vulnerability["screenshots"])
+      : [],
+    traffic_refs: Array.isArray(raw.traffic_refs)
+      ? (raw.traffic_refs.filter((r) => typeof r === "string") as string[])
+      : [],
   };
 }
 

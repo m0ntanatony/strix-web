@@ -77,6 +77,7 @@ Everything is in `deploy/web/.env`. Every option is listed, with comments, in
 | `STRIX_DATA_DIR` | Runs, logs, settings, lab clones. Mounted at the same path inside the container. Back this folder up. |
 | `STRIX_WEB_PASSWORD` / `STRIX_WEB_PASSWORD_HASH` | The login. Generate a hash with `docker run --rm -i strix-web strix web --hash-password`. |
 | `STRIX_LLM`, `LLM_API_KEY` | Optional. They override what you save in **Settings → General**. |
+| `STRIX_TRAFFIC_MAX_MB` | Size limit for one scan's recorded traffic (default 1024). |
 | `STRIX_LAB_*` | Lab limits: free-disk minimum, per-container memory and CPU, how long an app gets to start. |
 
 **Settings, MCP servers and skills:** what you save in the UI (Settings →
@@ -89,6 +90,17 @@ rebuilds.
   newest commit into this checkout and rebuilds the container. If the
   repository is private, save a GitHub token on that page first.
 - **By hand:** run `git pull`, then `bash deploy/web/install.sh`.
+
+## Traffic and evidence
+
+- **Traffic tab:** every request the agents send through the scan's proxy
+  (Caido) is copied into the run folder while the scan runs, so it stays
+  after the sandbox is gone. Filter by method, status or host, search URLs,
+  headers and bodies, copy a request as curl, download the raw message.
+- **Evidence:** "Evidence for…" on a request links it to a finding. Agents
+  link the requests that prove a finding, and attach screenshots taken with
+  the sandbox browser. On the issue page you can paste or drop your own
+  screenshots. The PDF report includes both.
 
 ## Research lab
 

@@ -68,3 +68,12 @@ export function useUrlParam<T extends string>(
   );
   return [value, set];
 }
+
+/**
+ * Go somewhere else in the app as if the address bar had been followed:
+ * a history entry, then the same handling Back/Forward get.
+ */
+export function navigateTo(values: Record<string, string | null>): void {
+  writeParams(values, true);
+  window.dispatchEvent(new PopStateEvent("popstate"));
+}

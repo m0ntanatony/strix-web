@@ -14,6 +14,7 @@ the user's own hands. Strix cannot read the delivered report.
 from __future__ import annotations
 
 import html
+import logging
 import re
 import secrets
 from datetime import datetime
@@ -27,9 +28,11 @@ from reportlab.lib.enums import TA_CENTER
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
+from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas as pdfcanvas
 from reportlab.platypus import (
     Flowable,
+    Image,
     KeepTogether,
     PageBreak,
     Paragraph,
@@ -51,6 +54,9 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from markdown_it.token import Token
+
+
+logger = logging.getLogger(__name__)
 
 
 # Palette lifted from the cloud report theme (styles/base.ts, docx/theme.ts).
@@ -561,8 +567,107 @@ def _field_block(
     return flow
 
 
+_IMAGE_WIDTH = 170 * mm
+_IMAGE_MAX_HEIGHT = 120 * mm
+_PDF_EXCHANGES = 6
+_PDF_MESSAGE_CHARS = 3500
+_PDF_LINE = 105
+
+
+def _hard_wrap(text: str, width: int = _PDF_LINE) -> str:
+    """Break lines without spaces (cookies, tokens) so they stay on the page."""
+    lines: list[str] = []
+    for line in text.splitlines():
+        lines.extend(line[i : i + width] for i in range(0, max(len(line), 1), width))
+    return "\n".join(lines)
+
+
+def _screenshot_flowables(
+    styles: dict[str, ParagraphStyle], run_dir: Path, vuln: dict[str, Any]
+) -> list[Flowable]:
+    from strix.tools.reporting.evidence import evidence_path  # noqa: PLC0415
+
+    flow: list[Flowable] = []
+    for shot in vuln.get("screenshots") or []:
+        if not isinstance(shot, dict):
+            continue
+        path = evidence_path(run_dir, str(shot.get("file") or ""))
+        if path is None or path.suffix.lower() == ".webp":
+            continue  # reportlab cannot draw WebP
+        try:
+            reader = ImageReader(str(path))
+            width, height = reader.getSize()
+        except Exception:  # noqa: BLE001 - a broken image must not break the report
+            logger.warning("Skipping unreadable screenshot %s", path, exc_info=True)
+            continue
+        scale = min(_IMAGE_WIDTH / width, _IMAGE_MAX_HEIGHT / height, 1.0)
+        image = Image(str(path), width=width * scale, height=height * scale)
+        image.hAlign = "LEFT"
+        block: list[Flowable] = [Spacer(1, 6), image]
+        caption = str(shot.get("caption") or "").strip()
+        if caption:
+            block.append(Paragraph(_esc(caption), styles["meta_inline"]))
+        flow.append(KeepTogether(block))
+    if flow:
+        flow.insert(0, Paragraph("SCREENSHOTS", styles["field_label"]))
+    return flow
+
+
+def _message_text(message: dict[str, Any]) -> str:
+    if not message.get("present"):
+        return "(not recorded)"
+    text = str(message.get("head") or "")
+    if message.get("binary"):
+        text += f"\n\n[{message.get('body_size', 0)} bytes of binary data]"
+    elif message.get("body"):
+        text += "\n\n" + str(message["body"])
+    if len(text) > _PDF_MESSAGE_CHARS:
+        text = (
+            text[:_PDF_MESSAGE_CHARS] + f"\n[... {len(text) - _PDF_MESSAGE_CHARS} more characters]"
+        )
+    return _hard_wrap(text)
+
+
+def _traffic_flowables(
+    styles: dict[str, ParagraphStyle], run_dir: Path, vuln: dict[str, Any]
+) -> list[Flowable]:
+    from strix.report import traffic  # noqa: PLC0415
+
+    refs = vuln.get("traffic_refs")
+    if not isinstance(refs, list):
+        refs = traffic.finding_refs(run_dir, vuln)
+    flow: list[Flowable] = []
+    for ref in refs[:_PDF_EXCHANGES]:
+        item = traffic.get_exchange(run_dir, ref)
+        if item is None:
+            continue
+        status = item.get("status") or "no response"
+        flow.append(
+            Paragraph(
+                f"<b>{_esc(item.get('method'))}</b> {_esc(item.get('url'))} "
+                f"&rarr; {_esc(status)} &nbsp;<font color='#888888'>#{_esc(item.get('id'))}</font>",
+                styles["meta_inline"],
+            )
+        )
+        flow.append(Paragraph(_esc(_message_text(item["request"])), styles["code"]))
+        flow.append(Paragraph(_esc(_message_text(item["response"])), styles["code"]))
+    if flow:
+        flow.insert(0, Paragraph("HTTP EVIDENCE", styles["field_label"]))
+        if len(refs) > _PDF_EXCHANGES:
+            flow.append(
+                Paragraph(
+                    f"{len(refs) - _PDF_EXCHANGES} more linked requests are in the web UI.",
+                    styles["meta_inline"],
+                )
+            )
+    return flow
+
+
 def _finding_flowables(
-    styles: dict[str, ParagraphStyle], index: int, vuln: dict[str, Any]
+    styles: dict[str, ParagraphStyle],
+    index: int,
+    vuln: dict[str, Any],
+    run_dir: Path | None = None,
 ) -> list[Flowable]:
     title = vuln.get("title") or "Untitled finding"
     severity = _normalize_severity(vuln.get("severity"))
@@ -592,6 +697,10 @@ def _finding_flowables(
     poc_script = _strip_code_fence(vuln.get("poc_script_code"))
     story.extend(_field_block(styles, "PoC script", poc_script, code=True))
     story.extend(_field_block(styles, "Evidence", vuln.get("evidence"), code=True))
+
+    if run_dir is not None:
+        story.extend(_screenshot_flowables(styles, run_dir, vuln))
+        story.extend(_traffic_flowables(styles, run_dir, vuln))
 
     remediation = vuln.get("remediation_steps")
     if isinstance(remediation, list):
@@ -633,10 +742,15 @@ def _overview_flowables(
     return story
 
 
-def generate_report_pdf(run_dir: Path) -> bytes:
-    """Render a branded, full-detail PDF report for the run at ``run_dir``."""
+def generate_report_pdf(run_dir: Path, findings: list[Any] | None = None) -> bytes:
+    """Render a branded, full-detail PDF report for the run at ``run_dir``.
+
+    ``findings`` replaces the scan's own list, so the web UI can pass the
+    findings as the operator triaged them (edits merged in, dismissed ones out).
+    """
     record = read_run_summary(run_dir)
-    vulns = [v for v in read_vulnerabilities(run_dir) if isinstance(v, dict)]
+    source = read_vulnerabilities(run_dir) if findings is None else findings
+    vulns = [v for v in source if isinstance(v, dict)]
     counts = severity_counts(vulns)
     run_name = str(record.get("run_name") or run_dir.name)
 
@@ -662,7 +776,7 @@ def generate_report_pdf(run_dir: Path) -> bytes:
     story.append(Spacer(1, 16))
     if vulns:
         for index, vuln in enumerate(vulns, start=1):
-            story.extend(_finding_flowables(styles, index, vuln))
+            story.extend(_finding_flowables(styles, index, vuln, run_dir))
     else:
         story.append(Paragraph("No findings were recorded for this run.", styles["body"]))
 

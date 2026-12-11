@@ -22,10 +22,15 @@ exposing it beyond a trusted network.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import gzip
 import json
 import logging
 import mimetypes
+import re
+import secrets
+import sqlite3
 import threading
 import time
 from datetime import datetime
@@ -52,6 +57,8 @@ from strix.interface.web.runcache import Encoded, EncodedCache, FileCache
 from strix.interface.web.transcripts import TranscriptCache
 from strix.interface.web.updater import ScansActive, UpdateError, Updater
 from strix.interface.web.versions import VersionService, build_info_path
+from strix.report import traffic
+from strix.tools.reporting import evidence as finding_evidence
 
 
 if TYPE_CHECKING:
@@ -90,6 +97,43 @@ _DOWNLOADS: dict[str, tuple[str, str]] = {
     "json": ("vulnerabilities.json", "application/json"),
     "sarif": ("findings.sarif", "application/sarif+json"),
 }
+
+
+def _with_traffic_refs(run_dir: Path, findings: list[Any]) -> list[Any]:
+    """Name each finding's linked exchanges as refs into the run's traffic file."""
+    for finding in findings:
+        if isinstance(finding, dict):
+            try:
+                finding["traffic_refs"] = traffic.finding_refs(run_dir, finding)
+            except sqlite3.Error:
+                finding["traffic_refs"] = []
+    return findings
+
+
+def _traffic_links(findings: list[Any]) -> dict[str, list[dict[str, str]]]:
+    """ref -> the findings that cite it, for the Traffic tab."""
+    links: dict[str, list[dict[str, str]]] = {}
+    for finding in findings:
+        if not isinstance(finding, dict):
+            continue
+        for ref in finding.get("traffic_refs") or []:
+            links.setdefault(ref, []).append(
+                {
+                    "id": str(finding.get("id") or ""),
+                    "title": str(finding.get("title") or ""),
+                    "severity": str(finding.get("severity") or ""),
+                }
+            )
+    return links
+
+
+_IMAGE_TYPES = {
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "webp": "image/webp",
+    "gif": "image/gif",
+}
+_MAX_UPLOAD_BYTES = 12 * 1024 * 1024
 
 
 class WebState:
@@ -199,10 +243,13 @@ class WebState:
         return self.files.get(
             ("findings", str(run_dir), include_hidden),
             paths,
-            lambda: issues.apply_overlay(
-                read_vulnerabilities(run_dir),
-                issues.read_overlay(self.data_dir, run_dir.name),
-                include_hidden=include_hidden,
+            lambda: _with_traffic_refs(
+                run_dir,
+                issues.apply_overlay(
+                    read_vulnerabilities(run_dir),
+                    issues.read_overlay(self.data_dir, run_dir.name),
+                    include_hidden=include_hidden,
+                ),
             ),
         )
 
@@ -434,9 +481,9 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(data)
 
-        def _read_body(self) -> dict[str, Any] | None:
+        def _read_body(self, limit: int = _MAX_BODY_BYTES) -> dict[str, Any] | None:
             length = int(self.headers.get("Content-Length") or 0)
-            if length > _MAX_BODY_BYTES:
+            if length > limit:
                 return None
             raw = self.rfile.read(length) if length else b""
             try:
@@ -572,7 +619,9 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 status, payload = lab_routes.handle_get(state.lab, path, query)
                 self._send_json(status, payload)
             elif path in {"/api/run", "/api/vulnerabilities", "/api/report", "/api/transcript",
-                          "/api/approvals", "/api/agents", "/api/report/download"}:  # fmt: skip
+                          "/api/approvals", "/api/agents", "/api/report/download",
+                          "/api/traffic", "/api/traffic/item", "/api/traffic/raw",
+                          "/api/evidence"}:  # fmt: skip
                 self._get_run_scoped(path, query)
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown endpoint"})
@@ -607,8 +656,83 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 except ControlUnavailableError:
                     agents = {"agents": []}
                 self._send_json(HTTPStatus.OK, {"live": bool(agents.get("agents")), **agents})
+            elif path.startswith("/api/traffic"):
+                self._traffic(run_dir, path, query)
+            elif path == "/api/evidence":
+                self._evidence_file(run_dir, (query.get("file") or [""])[0])
             else:
                 self._download(run_dir, (query.get("format") or ["pdf"])[0])
+
+        def _traffic(self, run_dir: Path, path: str, query: dict[str, list[str]]) -> None:
+            def arg(name: str) -> str:
+                return (query.get(name) or [""])[0].strip()
+
+            ref = arg("ref")
+            try:
+                if path == "/api/traffic":
+                    limit = int(arg("limit")) if arg("limit").isdigit() else 100
+                    offset = int(arg("offset")) if arg("offset").isdigit() else 0
+                    finding = arg("finding")
+                    findings = state.findings(run_dir)
+                    refs = None
+                    if finding:
+                        match = issues.find_issue(findings, finding)
+                        refs = list((match or {}).get("traffic_refs") or [])
+                    payload = traffic.list_exchanges(
+                        run_dir,
+                        q=arg("q")[:200],
+                        method=arg("method")[:16],
+                        status=arg("status"),
+                        host=arg("host")[:255],
+                        refs=refs,
+                        limit=limit,
+                        offset=offset,
+                    )
+                    links = _traffic_links(findings)
+                    for item in payload["items"]:
+                        item["findings"] = links.get(item["ref"], [])
+                    self._send_json(HTTPStatus.OK, payload)
+                elif path == "/api/traffic/item":
+                    item = traffic.get_exchange(run_dir, ref)
+                    if item is None:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "not recorded"})
+                        return
+                    item["findings"] = _traffic_links(state.findings(run_dir)).get(ref, [])
+                    self._send_json(HTTPStatus.OK, item)
+                else:
+                    part = arg("part")
+                    raw = traffic.get_raw(run_dir, ref, part)
+                    if raw is None:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "not recorded"})
+                        return
+                    name = f"{run_dir.name}-{ref.replace(':', '-')}-{part}.http"
+                    self._send_bytes(raw, "application/octet-stream", name)
+            except sqlite3.Error as exc:
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": f"traffic file: {exc}"})
+
+        def _evidence_file(self, run_dir: Path, name: str) -> None:
+            path = finding_evidence.evidence_path(run_dir, name)
+            content_type = _IMAGE_TYPES.get(name.rsplit(".", 1)[-1].lower()) if path else None
+            if path is None or content_type is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "no such file"})
+                return
+            data = path.read_bytes()
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "private, max-age=86400")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _report_findings(self, run_dir: Path) -> list[Any]:
+            """Findings as triaged: edits in; dismissed and false positives out."""
+            return [
+                f
+                for f in state.findings(run_dir)
+                if not (isinstance(f, dict) and f.get("status") == "false_positive")
+            ]
 
         def _download(self, run_dir: Path, fmt: str) -> None:
             name = run_dir.name
@@ -616,7 +740,9 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 from strix.interface.viewer.report_pdf import generate_report_pdf
 
                 self._send_bytes(
-                    generate_report_pdf(run_dir), "application/pdf", f"strix-report-{name}.pdf"
+                    generate_report_pdf(run_dir, self._report_findings(run_dir)),
+                    "application/pdf",
+                    f"strix-report-{name}.pdf",
                 )
                 return
             spec = _DOWNLOADS.get(fmt)
@@ -636,7 +762,9 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
             if not self._same_origin():
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "cross_origin"})
                 return
-            body = self._read_body()
+            body = self._read_body(
+                _MAX_UPLOAD_BYTES if path == "/api/issues/screenshot-upload" else _MAX_BODY_BYTES
+            )
             if body is None:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_body"})
                 return
@@ -713,7 +841,9 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 status, payload = lab_routes.handle_post(state.lab, state.watcher, path, body)
                 self._send_json(status, payload)
             elif path in {"/api/issues/update", "/api/issues/hide", "/api/issues/follow-up",
-                          "/api/issues/comment", "/api/issues/comment-delete"}:  # fmt: skip
+                          "/api/issues/comment", "/api/issues/comment-delete",
+                          "/api/issues/traffic", "/api/issues/screenshot-upload",
+                          "/api/issues/screenshot-remove"}:  # fmt: skip
                 self._issue_action(path.rsplit("/", 1)[1], body)
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown endpoint"})
@@ -824,6 +954,8 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                         except (issues.IssueError, LaunchError, ControlUnavailableError) as exc:
                             result["task_error"] = str(exc)
                     self._send_json(HTTPStatus.OK, result)
+                elif action in {"traffic", "screenshot-upload", "screenshot-remove"}:
+                    self._evidence_action(action, run_dir, issue_id, body)
                 elif action == "comment-delete":
                     removed = issues.delete_comment(
                         state.data_dir, run, issue_id, str(body.get("entry") or "")
@@ -836,6 +968,50 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             except LaunchError as exc:
                 self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+
+        def _evidence_action(
+            self, action: str, run_dir: Path, issue_id: str, body: dict[str, Any]
+        ) -> None:
+            """Link traffic to a finding, or add or remove one of its screenshots."""
+            if self._finding(run_dir, issue_id) is None:
+                raise issues.IssueError("Unknown finding.")
+            run = run_dir.name
+            if action == "traffic":
+                ref = str(body.get("ref") or "")
+                item = traffic.get_exchange(run_dir, ref)
+                label = f"{item['method']} {item['url']} (#{item['id']})" if item else ref
+                linked = bool(body.get("linked", True))
+                issues.link_traffic(state.data_dir, run, issue_id, ref, linked=linked, label=label)
+                self._send_json(HTTPStatus.OK, {"ok": True})
+            elif action == "screenshot-upload":
+                shot = self._save_upload(run_dir, issue_id, body)
+                self._send_json(HTTPStatus.OK, {"ok": True, "screenshot": shot})
+            else:
+                file_name = str(body.get("file") or "")
+                issues.remove_screenshot(state.data_dir, run, issue_id, file_name)
+                self._send_json(HTTPStatus.OK, {"ok": True})
+
+        def _save_upload(
+            self, run_dir: Path, issue_id: str, body: dict[str, Any]
+        ) -> dict[str, str]:
+            """Save a pasted or dropped image under the run's evidence folder."""
+            try:
+                data = base64.b64decode(str(body.get("data") or ""), validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise issues.IssueError("The image is not valid base64.") from exc
+            ext = finding_evidence.image_kind(data)
+            if ext is None:
+                raise issues.IssueError("Only PNG, JPEG, WebP or GIF images.")
+            if len(data) > finding_evidence.MAX_SCREENSHOT_BYTES:
+                raise issues.IssueError("Images are limited to 8 MB.")
+            safe_id = re.sub(r"[^A-Za-z0-9_-]", "", issue_id)[:60] or "issue"
+            folder = run_dir / finding_evidence.EVIDENCE_DIR
+            folder.mkdir(parents=True, exist_ok=True)
+            name = f"{safe_id}-op-{secrets.token_hex(4)}.{ext}"
+            (folder / name).write_bytes(data)
+            return issues.add_screenshot(
+                state.data_dir, run_dir.name, issue_id, name, str(body.get("caption") or "")
+            )
 
         def _finding(self, run_dir: Path, issue_id: str) -> dict[str, Any] | None:
             overlay = issues.read_overlay(state.data_dir, run_dir.name)

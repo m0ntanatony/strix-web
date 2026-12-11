@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
+import IssueEvidence from "@/components/web/IssueEvidence";
 import remarkGfm from "remark-gfm";
 import {
   ArrowLeft,
@@ -246,6 +247,8 @@ export default function IssuePage({
           )}
 
           <Reproduction issue={issue} />
+
+          {run && <IssueEvidence issue={issue} run={run} onChanged={onChanged} />}
 
           <div className="space-y-5">
             <EditableSection
@@ -983,6 +986,18 @@ function TimelineEntry({ entry, onDelete }: { entry: Activity; onDelete?: () => 
 }
 
 function describeChange(field: string, from: unknown, to: unknown): ReactNode {
+  if (field === "http_evidence") {
+    return to ? (
+      <>
+        linked <Chip>{String(to)}</Chip> as evidence
+      </>
+    ) : (
+      <>
+        unlinked <Chip struck>{String(from)}</Chip>
+      </>
+    );
+  }
+  if (field === "screenshots") return to ? "added a screenshot" : "removed a screenshot";
   const label = FIELD_LABEL[field] ?? field;
   const show = (v: unknown) => {
     if (Array.isArray(v)) return v.length ? v.join(", ") : "none";
