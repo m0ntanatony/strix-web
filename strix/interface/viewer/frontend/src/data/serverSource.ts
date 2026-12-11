@@ -960,6 +960,10 @@ export interface LabProject {
     image: string | null;
     env: Record<string, string>;
     auto_teardown?: boolean;
+    /** Read from the image when no port is set. */
+    detected_port?: number | null;
+    detected_for?: string | null;
+    exposed_ports?: string[];
   };
   deployments: Record<string, LabDeployment>;
   watch: {

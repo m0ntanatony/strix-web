@@ -6,6 +6,7 @@ paths here. Each handler returns ``(status, payload)``.
 
 from __future__ import annotations
 
+import threading
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 
@@ -134,7 +135,14 @@ def handle_post(lab: Lab, watcher: Watcher, path: str, body: dict[str, Any]) -> 
         project_id = str(body.get("id") or "")
         lab.projects.require(project_id)
         if path == "/api/lab/projects/update":
-            return HTTPStatus.OK, {"ok": True, "project": lab.projects.set_config(project_id, body)}
+            project = lab.projects.set_config(project_id, body)
+            deploy = project.get("deploy") or {}
+            if deploy.get("mode") == "image" and not deploy.get("port"):
+                # Read the image's own port now, so launching later needs no pull.
+                threading.Thread(
+                    target=lab.deployer.detect_port, args=(project_id,), daemon=True
+                ).start()
+            return HTTPStatus.OK, {"ok": True, "project": project}
         if path == "/api/lab/projects/delete":
             lab.projects.delete(project_id)
             return HTTPStatus.OK, {"ok": True}

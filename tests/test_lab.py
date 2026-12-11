@@ -19,6 +19,7 @@ from strix.interface.web.lab import Lab
 from strix.interface.web.lab_deploy import (
     DeployRefusedError,
     image_compose,
+    pick_port,
     run_command,
     sanitize_compose,
 )
@@ -232,8 +233,13 @@ class FakeDocker:
         self.calls: list[list[str]] = []
         self.networks: set[str] = set()
         self.envs: list[dict[str, str] | None] = []
+        # Images "on Docker Hub" by their declared ports; pulling makes them local.
+        self.registry: dict[str, dict[str, Any]] = {}
+        self.local: set[str] = set()
+        self.probes: list[list[str]] = []
+        self.answers = True
 
-    def __call__(
+    def __call__(  # noqa: PLR0911
         self, argv: list[str], timeout: int, env: dict[str, str] | None, log: Path | None
     ) -> tuple[int, str]:
         del timeout
@@ -246,6 +252,19 @@ class FakeDocker:
         if argv[1:3] == ["network", "create"]:
             self.networks.add(argv[-1])
             return 0, ""
+        if argv[1:3] == ["image", "inspect"]:
+            image = argv[-1]
+            if image in self.local:
+                return 0, json.dumps(self.registry[image]) + "\n"
+            return 1, f"Error: No such image: {image}"
+        if argv[1] == "pull":
+            if argv[-1] in self.registry:
+                self.local.add(argv[-1])
+                return 0, ""
+            return 1, "pull access denied"
+        if argv[1] == "run" and "nc -z" in " ".join(argv):
+            self.probes.append(argv)
+            return (0, "") if self.answers else (1, "")
         if "config" in argv:
             self.envs.append(env)
             path = Path(argv[argv.index("-f") + 1])
@@ -460,6 +479,79 @@ def test_resuming_a_lab_run_brings_its_app_back_first(
     resumed = _scans(state)[-1]
     assert f"--resume={run}" in resumed["argv"]
     assert resumed["network"] == f"strixlab-{project_id}"
+
+
+def test_the_web_port_is_picked_from_what_an_image_declares() -> None:
+    assert pick_port(["22/tcp", "3000/tcp"]) == 3000  # gitea
+    assert pick_port(["80/tcp", "3000/tcp"]) == 80
+    assert pick_port(["22/tcp", "8443/tcp"]) == 8443
+    assert pick_port(["53/udp", "9999/tcp"]) == 9999
+    assert pick_port(["5432/tcp"]) is None
+    assert pick_port([]) is None
+
+
+def test_an_image_without_a_port_is_reached_on_the_port_it_declares(
+    lab_web: tuple[Client, WebState, FakeDocker], upstream: Path
+) -> None:
+    client, state, docker = lab_web
+    docker.registry["gitea/gitea:latest"] = {"22/tcp": {}, "3000/tcp": {}}
+    project_id = _add_project(client, upstream, mode="image", image="gitea/gitea:latest")
+    status, payload = client.post("/api/lab/launch", {"id": project_id, "kind": "zero_day"})
+    assert status == 200, payload
+    scan = _wait(lambda: _scans(state))[0]
+    assert f"--target=http://target.{project_id}.lab:3000" in scan["argv"]
+    # The scan started only after the app answered on that port.
+    assert docker.probes and all(p[-3:-1] == [f"target.{project_id}.lab", "3000"]
+                                 for p in docker.probes)  # fmt: skip
+    _, project = client.get(f"/api/lab/project?id={project_id}")
+    deploy = project["project"]["deploy"]
+    assert deploy["port"] is None and deploy["detected_port"] == 3000
+    assert deploy["exposed_ports"] == ["22/tcp", "3000/tcp"]
+    deployment = project["project"]["deployments"]["target"]
+    assert deployment["url"] == f"http://target.{project_id}.lab:3000"
+    # Another image forgets what was read from the first one.
+    client.post("/api/lab/projects/update", {"id": project_id, "deploy": {"image": "x/y:1"}})
+    _, project = client.get(f"/api/lab/project?id={project_id}")
+    assert state.lab.deployer.port_for(project["project"]) == 80
+
+
+def test_an_app_that_never_answers_fails_its_run_with_the_reason(
+    lab_web: tuple[Client, WebState, FakeDocker], upstream: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, state, docker = lab_web
+    monkeypatch.setenv("STRIX_LAB_READY_TIMEOUT", "10")
+    docker.answers = False
+    project_id = _add_project(client, upstream, mode="image", image="nginx:alpine", port=8080)
+    status, payload = client.post("/api/lab/launch", {"id": project_id, "kind": "zero_day"})
+    assert status == 200, payload
+    run = payload["run"]
+    _wait(lambda: state.jobs.read_job(run)["state"] == "failed")
+    error = state.jobs.read_job(run)["error"]
+    assert f"Nothing answered at target.{project_id}.lab:8080 within 10s" in error
+    assert "Set the port" in error
+    assert _scans(state) == []
+    _, project = client.get(f"/api/lab/project?id={project_id}")
+    assert project["project"]["deployments"]["target"]["state"] == "failed"
+    assert "=== app logs" in state.lab.deployer.read_log(project_id, "target")
+
+
+def test_resuming_after_the_port_changed_says_so(
+    lab_web: tuple[Client, WebState, FakeDocker], upstream: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, state, _ = lab_web
+    monkeypatch.setenv("FAKE_SCAN_SECONDS", "0.5")
+    project_id = _add_project(client, upstream, mode="image", image="nginx:alpine", port=80)
+    _, payload = client.post("/api/lab/launch", {"id": project_id, "kind": "zero_day"})
+    run = payload["run"]
+    _wait(lambda: _scans(state))
+    _wait(lambda: not client.get(f"/api/lab/project?id={project_id}")[1]["project"]["deployments"])
+    _wait(lambda: not state.jobs.is_active(run))
+    client.post("/api/lab/projects/update", {"id": project_id, "deploy": {"port": 8080}})
+    status, payload = client.post("/api/scans/resume", {"run": run})
+    assert status == 200, payload
+    _wait(lambda: state.jobs.read_job(run)["state"] == "failed")
+    assert "its port changed" in state.jobs.read_job(run)["error"]
+    assert len(_scans(state)) == 1
 
 
 def test_watch_reviews_new_commits_and_chases_silent_fixes(

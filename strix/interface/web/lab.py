@@ -48,8 +48,12 @@ _RULES = (
     "project's real deployments, its users, package registries (beyond downloading), issue "
     "trackers or any other third party, and do not publish anything. Report only what you "
     "demonstrated: a finding needs a working proof of concept against a lab URL (or, where no "
-    "instance runs, a reproducible harness against the checked-out code)."
+    "instance runs, a reproducible harness against the checked-out code). If a lab URL stops "
+    "answering, give it about five minutes (the app may be restarting); if it is still down, "
+    "write that down and finish the scan with what you have. Never keep polling a dead target."
 )
+# A reused deployment was checked when it came up; this re-check is short.
+_PREPARE_PROBE_SECONDS = 60
 
 
 def _clip(text: str, limit: int) -> str:
@@ -244,6 +248,7 @@ class Lab:
                             f"the {slot} deployment did not come up: "
                             f"{deployment.get('error') or state}"
                         )
+                    self._check_answers(project_id, slot, lab, deployment)
                     self.jobs.note(name, f"Lab: {slot} is up at {deployment.get('url')}")
                 else:
                     self.projects.checkout(project_id, slot, sha)
@@ -260,6 +265,22 @@ class Lab:
                 start()
             except LaunchError as exc:
                 self.jobs.fail(name, str(exc))
+
+    def _check_answers(
+        self, project_id: str, slot: str, lab: dict[str, Any], deployment: dict[str, Any]
+    ) -> None:
+        """The scan only starts once the URL its agents were given answers."""
+        url = (lab.get("urls") or {}).get(slot) or deployment.get("url")
+        if deployment.get("url") and url != deployment.get("url"):
+            raise LabError(
+                f"this scan was given {url}, but the {slot} app now runs at "
+                f"{deployment.get('url')} (its port changed). Launch a new scan."
+            )
+        problem = self.deployer.probe(project_id, url, _PREPARE_PROBE_SECONDS)
+        if problem:
+            project = self.projects.require(project_id)
+            raise LabError(f"the {slot} app does not answer. {problem} "
+                           f"{self.deployer.port_hint(project)}")  # fmt: skip
 
     def on_scan_exit(self, name: str) -> None:
         """Free what a finished run used, unless another run still needs it.
@@ -312,6 +333,8 @@ class Lab:
     def _lab_meta(
         self, project: dict[str, Any], kind: str, slots: dict[str, str], deployed: bool
     ) -> dict[str, Any]:
+        if deployed and self.deployer.detect_port(project["id"]) is not None:
+            project = self.projects.require(project["id"])
         urls = {slot: self.deployer.url_for(project, slot) if deployed else None for slot in slots}
         return {
             "project": project["id"],

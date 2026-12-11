@@ -235,6 +235,8 @@ function SetupTab({ project, refs, reload }: { project: LabProject; refs: Refs |
   const [entry, setEntry] = useState(project.deploy.entry_service ?? "");
   const [port, setPort] = useState(project.deploy.port ? String(project.deploy.port) : "");
   const [image, setImage] = useState(project.deploy.image ?? "");
+  const detectedPort =
+    project.deploy.detected_for && project.deploy.detected_for === image.trim() ? project.deploy.detected_port : null;
   const [env, setEnv] = useState(
     Object.entries(project.deploy.env ?? {})
       .map(([k, v]) => `${k}=${v}`)
@@ -395,8 +397,20 @@ function SetupTab({ project, refs, reload }: { project: LabProject; refs: Refs |
                 placeholder="gitea/gitea:1.21.0"
               />
             </Field>
-            <Field label="Port inside the container">
-              <input value={port} onChange={(e) => setPort(e.target.value)} className={inputClass} placeholder="80" />
+            <Field
+              label="Port inside the container"
+              hint={
+                detectedPort && !port.trim()
+                  ? `Empty: ${detectedPort}, the port the image declares.`
+                  : "Empty: the port the image declares."
+              }
+            >
+              <input
+                value={port}
+                onChange={(e) => setPort(e.target.value)}
+                className={inputClass}
+                placeholder={detectedPort ? String(detectedPort) : "auto"}
+              />
             </Field>
           </div>
         )}

@@ -29,6 +29,7 @@ import threading
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from strix.interface.web.lab_projects import LabError, now_iso, require_disk, valid_slot
 
@@ -48,6 +49,21 @@ SLOTS = ("vulnerable", "patched", "target", "watch")
 _UP_TIMEOUT = 1800
 _CMD_TIMEOUT = 120
 _LOG_TAIL = 64 * 1024
+# A tiny container on the lab network checks that the app answers; pinned so
+# the check never runs an image that changed under the same tag.
+_PROBE_IMAGE = (
+    "busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
+)
+_PROBE_SCRIPT = (
+    'end=$(( $(date +%s) + $3 )); while :; do nc -z -w 3 "$1" "$2" && exit 0; '
+    '[ "$(date +%s)" -ge "$end" ] && exit 1; sleep 2; done'
+)
+# Ports an image declares that are never the web app (SSH, mail, databases, ...).
+_NON_HTTP_PORTS = frozenset(
+    {21, 22, 23, 25, 53, 110, 143, 465, 587, 993, 995, 1433, 1521, 2375, 2376, 3306,
+     5432, 5672, 6379, 9042, 11211, 27017}
+)  # fmt: skip
+_HTTP_PORTS = (80, 8080, 3000, 8000, 5000, 8081, 8888, 9000)
 
 # Capabilities a normal application may ask for. Anything else (SYS_ADMIN,
 # SYS_PTRACE, SYS_MODULE, DAC_READ_SEARCH, BPF, ALL, ...) reaches the host.
@@ -308,6 +324,28 @@ def _build_problems(build: dict[str, Any], root: Path) -> list[str]:
     return problems
 
 
+def ready_timeout() -> int:
+    """Seconds a fresh deployment gets to start answering on its port."""
+    try:
+        return max(10, int(os.environ.get("STRIX_LAB_READY_TIMEOUT", "300")))
+    except ValueError:
+        return 300
+
+
+def pick_port(exposed: list[str]) -> int | None:
+    """The web port among an image's declared ports (``["22/tcp", "3000/tcp"]`` -> 3000)."""
+    ports = set()
+    for item in exposed:
+        number, _, proto = str(item).partition("/")
+        if (proto or "tcp") == "tcp" and number.isdigit():
+            ports.add(int(number))
+    for port in _HTTP_PORTS:
+        if port in ports:
+            return port
+    candidates = sorted(ports - _NON_HTTP_PORTS)
+    return candidates[0] if candidates else None
+
+
 def image_compose(image: str, env: dict[str, str]) -> dict[str, Any]:
     """The compose document for a single published image."""
     return {"services": {"app": {"image": image, "environment": dict(env)}}}
@@ -369,12 +407,101 @@ class Deployer:
     def compose_path(self, project_id: str, slot: str) -> Path:
         return self.logs_dir / f"{project_id}-{slot}.compose.json"
 
+    @staticmethod
+    def port_for(project: dict[str, Any]) -> int:
+        """The port the app answers on: the one set, else the image's own, else 80."""
+        deploy = project.get("deploy") or {}
+        if deploy.get("port"):
+            return int(deploy["port"])
+        if (
+            deploy.get("mode") == "image"
+            and deploy.get("detected_for") == deploy.get("image")
+            and deploy.get("detected_port")
+        ):
+            return int(deploy["detected_port"])
+        return 80
+
     def url_for(self, project: dict[str, Any], slot: str) -> str | None:
         deploy = project.get("deploy") or {}
         if deploy.get("mode") == "none":
             return None
-        port = deploy.get("port") or 80
-        return f"http://{alias_for(project['id'], slot)}:{port}"
+        return f"http://{alias_for(project['id'], slot)}:{self.port_for(project)}"
+
+    def image_ports(self, image: str, *, pull: bool) -> list[str] | None:
+        """The ports ``image`` declares, pulling it first when asked; None if unreadable."""
+        argv = ["docker", "image", "inspect", "--format", "{{json .Config.ExposedPorts}}", image]
+        code, output = self.run(argv, _CMD_TIMEOUT, None, None)
+        if code != 0 and pull:
+            pulled, _ = self.run(["docker", "pull", "--quiet", image], _UP_TIMEOUT, None, None)
+            if pulled == 0:
+                code, output = self.run(argv, _CMD_TIMEOUT, None, None)
+        if code != 0:
+            return None
+        try:
+            data = json.loads(output.strip() or "null")
+        except json.JSONDecodeError:
+            return None
+        return sorted(data) if isinstance(data, dict) else []
+
+    def detect_port(self, project_id: str, *, pull: bool = True) -> int | None:
+        """For an image with no port set, read and remember the port it declares."""
+        project = self.projects.get(project_id) or {}
+        deploy = project.get("deploy") or {}
+        image = deploy.get("image")
+        if deploy.get("mode") != "image" or not image or deploy.get("port"):
+            return None
+        if deploy.get("detected_for") == image:
+            return deploy.get("detected_port")
+        ports = self.image_ports(str(image), pull=pull)
+        if ports is None:
+            return None
+        port = pick_port(ports)
+
+        def mutate(p: dict[str, Any]) -> None:
+            p.setdefault("deploy", {}).update(
+                detected_port=port, detected_for=image, exposed_ports=ports
+            )
+
+        self.projects.update(project_id, mutate)
+        logger.info("lab: %s declares ports %s; using %s", image, ports, port)
+        return port
+
+    def probe(self, project_id: str, url: str | None, seconds: int | None = None) -> str | None:
+        """Wait for ``url`` to accept connections on the lab network.
+
+        Returns None once it does, else a sentence saying why not.
+        """
+        parts = urlsplit(url or "")
+        host = parts.hostname
+        if not host:
+            return None
+        port = parts.port or 80
+        seconds = seconds or ready_timeout()
+        code, output = self.run(
+            ["docker", "run", "--rm", "--network", network_name(project_id),
+             "--label", "strix.lab=1", "--label", f"strix.lab.project={project_id}",
+             _PROBE_IMAGE, "sh", "-c", _PROBE_SCRIPT, "probe", host, str(port), str(seconds)],
+            seconds + _CMD_TIMEOUT, None, None,
+        )  # fmt: skip
+        if code == 0:
+            return None
+        if code in (1, 124):
+            return f"Nothing answered at {host}:{port} within {seconds}s."
+        return f"Could not run the readiness check: {output.strip()[-300:]}"
+
+    def port_hint(self, project: dict[str, Any]) -> str:
+        deploy = project.get("deploy") or {}
+        if deploy.get("mode") == "image":
+            declared = (
+                deploy.get("exposed_ports")
+                if deploy.get("detected_for") == deploy.get("image")
+                else None
+            )
+            if declared:
+                return f"The image declares {', '.join(declared)}; set the app's port in Setup."
+            return "Set the port the app listens on in Setup."
+        entry = deploy.get("entry_service") or "the entry service"
+        return f"Check that {entry} listens on that port (Setup), and read the app logs."
 
     # -- deployment lifecycle -----------------------------------------------------
 
@@ -445,6 +572,19 @@ class Deployer:
             )  # fmt: skip
             if code != 0:
                 raise LabError(f"docker compose up failed (exit {code}); see the deploy log.")
+            # The image is local now, so its declared port is cheap to read.
+            self.detect_port(project_id, pull=False)
+            project = self.projects.require(project_id)
+            url = self.url_for(project, slot)
+            self._update(project_id, slot, url=url)
+            seconds = ready_timeout()
+            with log.open("a", encoding="utf-8") as handle:
+                handle.write(f"\n=== waiting up to {seconds}s for {url} to answer\n")
+            problem = self.probe(project_id, url, seconds)
+            if problem:
+                with log.open("a", encoding="utf-8") as handle:
+                    handle.write("\n=== app logs\n" + self.app_logs(project_id, slot, 60))
+                raise LabError(f"{problem} {self.port_hint(project)}")
             self._update(project_id, slot, state="up", error=None, up_at=now_iso())
         except LabError as exc:
             with log.open("a", encoding="utf-8") as handle:
@@ -664,5 +804,7 @@ __all__ = [
     "compose_project",
     "image_compose",
     "network_name",
+    "pick_port",
+    "ready_timeout",
     "sanitize_compose",
 ]
