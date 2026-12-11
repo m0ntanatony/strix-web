@@ -36,6 +36,7 @@ import {
   fetchRunSummary,
   fetchRuns,
   fetchTranscript,
+  mergeTranscript,
   fetchVulnerabilities,
   hideIssue,
   forgetAuth,
@@ -93,7 +94,10 @@ const TRUST_BANNER =
   "Your findings stay on your machine. They're rendered here locally in your browser and never uploaded or stored by Strix.";
 
 const SEVERITY_ORDER: VulnerabilitySeverity[] = ["critical", "high", "medium", "low"];
-const POLL_MS = 500;
+// A live scan's data. The transcript comes as deltas, but every poll still
+// costs the server a look at the run's files, and two live scans in a few tabs
+// add up; 1.5s is still live to read.
+const POLL_MS = 1500;
 
 export default function App() {
   const { web, username } = useWebMode();
@@ -143,7 +147,9 @@ export default function App() {
   // finish, get stopped), so keep the run list fresh.
   useEffect(() => {
     if (!web) return;
-    const id = setInterval(() => void refreshRuns(), 3000);
+    const id = setInterval(() => {
+      if (!document.hidden) void refreshRuns();
+    }, 4000);
     return () => clearInterval(id);
   }, [web, refreshRuns]);
 
@@ -151,6 +157,8 @@ export default function App() {
   // so switching to a past run (?run=<name>) reloads its data; a finished run
   // does a single full fetch and stops.
   const finishedRef = useRef(false);
+  // Where the held transcript is up to, so a poll asks only for what changed.
+  const cursorRef = useRef<string | null>(null);
   useEffect(() => {
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -158,6 +166,7 @@ export default function App() {
     // research-lab run waits minutes for its app) is polled less and less often.
     let failures = 0;
     finishedRef.current = false;
+    cursorRef.current = null;
 
     const schedule = () => {
       timer = setTimeout(tick, Math.min(POLL_MS * 2 ** failures, 5000));
@@ -165,6 +174,11 @@ export default function App() {
 
     const tick = async () => {
       if (cancelled) return;
+      // A background tab does not need the scan live; it catches up on return.
+      if (document.hidden) {
+        schedule();
+        return;
+      }
       try {
         const { summary, raw, finished } = await fetchRunSummary(activeRun);
         if (cancelled) return;
@@ -175,7 +189,7 @@ export default function App() {
           return; // stop polling
         }
         const [transcript, vulnerabilities] = await Promise.all([
-          fetchTranscript(activeRun).catch(() => ({ agents: [], events: [] })),
+          fetchTranscript(activeRun, cursorRef.current).catch(() => null),
           fetchVulnerabilities(summary.runId, activeRun).catch(() => [] as Vulnerability[]),
         ]);
         if (cancelled) return;
@@ -183,10 +197,13 @@ export default function App() {
           summary,
           raw,
           finished,
-          transcript,
+          transcript: transcript
+            ? mergeTranscript(prev?.transcript, transcript)
+            : (prev?.transcript ?? { agents: [], events: [] }),
           vulnerabilities,
           reportMarkdown: prev?.reportMarkdown ?? null,
         }));
+        if (transcript?.cursor) cursorRef.current = transcript.cursor;
         failures = 0;
         schedule();
       } catch (e) {
@@ -202,6 +219,7 @@ export default function App() {
         const full = await fetchAll(activeRun);
         if (cancelled) return;
         setRun(full);
+        cursorRef.current = full.transcript.cursor ?? null;
         if (full.finished) {
           finishedRef.current = true;
         } else {

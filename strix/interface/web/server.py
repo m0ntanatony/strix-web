@@ -22,10 +22,12 @@ exposing it beyond a trusted network.
 
 from __future__ import annotations
 
+import gzip
 import json
 import logging
 import mimetypes
 import threading
+import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
@@ -34,7 +36,6 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 from strix.core.paths import run_record_path
 from strix.interface.viewer.server import bundle_dir, run_list_entry
 from strix.interface.viewer.transcript import (
-    build_run_state,
     read_report_markdown,
     read_run_summary,
     read_vulnerabilities,
@@ -46,6 +47,7 @@ from strix.interface.web.control import ControlUnavailableError, call_control, r
 from strix.interface.web.jobs import JobManager, LaunchError, LaunchRequest, valid_run_name
 from strix.interface.web.lab import Lab
 from strix.interface.web.lab_watch import Watcher
+from strix.interface.web.transcripts import TranscriptCache
 
 
 if TYPE_CHECKING:
@@ -90,6 +92,10 @@ class WebState:
         # The open-source research lab; ``cli`` starts its commit watcher.
         self.lab = lab or Lab(data_dir, jobs)
         self.watcher = Watcher(self.lab)
+        self.transcripts = TranscriptCache()
+        # Every open tab polls the scan list; answer them all from one read.
+        self._runs_lock = threading.Lock()
+        self._runs_cache: tuple[float, dict[str, Any]] | None = None
 
     # -- run helpers -----------------------------------------------------------
 
@@ -141,6 +147,9 @@ class WebState:
         record["status"] = activity["status"]
         activity["stop_reason"] = self.stop_reason(run_dir, activity)
         record["web"] = activity
+        usage = record.get("llm_usage")
+        if isinstance(usage, dict):
+            record["llm_usage"] = _usage_totals(usage)
         return record
 
     def stop_reason(self, run_dir: Path, activity: dict[str, Any]) -> dict[str, str] | None:
@@ -148,6 +157,20 @@ class WebState:
         return stops.explain_stop(run_dir, activity, self.jobs.log_path(run_dir.name))
 
     def runs_payload(self) -> dict[str, Any]:
+        with self._runs_lock:
+            cached = self._runs_cache
+            if cached is not None and time.monotonic() - cached[0] < _RUNS_CACHE_SECONDS:
+                return cached[1]
+            payload = self._build_runs_payload()
+            self._runs_cache = (time.monotonic(), payload)
+            return payload
+
+    def forget_runs(self) -> None:
+        """An action changed a scan: the next list is read fresh."""
+        with self._runs_lock:
+            self._runs_cache = None
+
+    def _build_runs_payload(self) -> dict[str, Any]:
         runs = []
         for run_dir in self.run_dirs():
             entry = run_list_entry(run_dir)
@@ -175,6 +198,29 @@ class WebState:
             "runs": runs,
             "pending": self.jobs.pending_jobs(),
         }
+
+
+_RUNS_CACHE_SECONDS = 2.0
+# Smaller bodies are not worth compressing.
+_GZIP_MIN_BYTES = 2048
+
+
+def _usage_totals(usage: dict[str, Any]) -> dict[str, Any]:
+    """``llm_usage`` without its per-request log, which the UI never shows.
+
+    The log grows with every model call (hundreds of KB on a long scan) and
+    went out on every poll of the scan.
+    """
+    out = {k: v for k, v in usage.items() if k != "request_usage_entries"}
+    agents = usage.get("agents")
+    if isinstance(agents, list):
+        out["agents"] = [
+            {k: v for k, v in agent.items() if k != "request_usage_entries"}
+            if isinstance(agent, dict)
+            else agent
+            for agent in agents
+        ]
+    return out
 
 
 def _valid_agent_id(value: Any) -> bool:
@@ -217,10 +263,18 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
             self, status: HTTPStatus, payload: Any, headers: dict[str, str] | None = None
         ) -> None:
             body = json.dumps(payload).encode("utf-8")
+            compress = len(body) >= _GZIP_MIN_BYTES and "gzip" in self.headers.get(
+                "Accept-Encoding", ""
+            )
+            if compress:
+                body = gzip.compress(body, compresslevel=5)
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Vary", "Accept-Encoding")
+            if compress:
+                self.send_header("Content-Encoding", "gzip")
             for key, value in (headers or {}).items():
                 self.send_header(key, value)
             self.end_headers()
@@ -311,6 +365,7 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
 
         def do_POST(self) -> None:
             path = urlsplit(self.path).path
+            state.forget_runs()
             try:
                 self._post_api(path)
             except BrokenPipeError:
@@ -390,7 +445,8 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
             elif path == "/api/report":
                 self._send_json(HTTPStatus.OK, {"markdown": read_report_markdown(run_dir)})
             elif path == "/api/transcript":
-                self._send_json(HTTPStatus.OK, build_run_state(run_dir))
+                cursor = (query.get("cursor") or [""])[0] or None
+                self._send_json(HTTPStatus.OK, state.transcripts.payload(run_dir, cursor))
             elif path == "/api/approvals":
                 try:
                     payload = call_control(run_dir, "/approvals", timeout=6)
@@ -691,7 +747,7 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
 
         def _snapshot_root(self, run_dir: Path) -> str | None:
             """The root agent recorded in the run's own state, with no scan running."""
-            for agent in build_run_state(run_dir).get("agents") or []:
+            for agent in state.transcripts.payload(run_dir)["agents"]:
                 if isinstance(agent, dict) and not agent.get("parent_id"):
                     return str(agent.get("id"))
             return None

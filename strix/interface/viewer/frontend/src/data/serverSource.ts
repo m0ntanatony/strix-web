@@ -38,6 +38,10 @@ export interface Transcript {
   agents: TranscriptAgent[];
   events: TranscriptEvent[];
   approval_history?: ApprovalHistoryEntry[];
+  /** Web UI: pass back to get only what changed since this answer. */
+  cursor?: string;
+  /** Web UI: ``events`` holds only new or changed events. */
+  delta?: boolean;
 }
 
 export interface ApprovalHistoryEntry {
@@ -169,12 +173,46 @@ export async function fetchReportMarkdown(runName?: string | null): Promise<stri
   return obj?.markdown ?? null;
 }
 
-export async function fetchTranscript(runName?: string | null): Promise<Transcript> {
-  const obj = (await getJson("/api/transcript" + runQuery(runName))) as Partial<Transcript>;
+export async function fetchTranscript(runName?: string | null, cursor?: string | null): Promise<Transcript> {
+  let url = "/api/transcript" + runQuery(runName);
+  if (cursor) url += (url.includes("?") ? "&" : "?") + `cursor=${encodeURIComponent(cursor)}`;
+  const obj = (await getJson(url)) as Partial<Transcript>;
   return {
     agents: Array.isArray(obj?.agents) ? obj.agents : [],
     events: Array.isArray(obj?.events) ? obj.events : [],
     approval_history: Array.isArray(obj?.approval_history) ? obj.approval_history : [],
+    cursor: typeof obj?.cursor === "string" ? obj.cursor : undefined,
+    delta: obj?.delta === true,
+  };
+}
+
+/**
+ * Apply an answer to the transcript held so far. A delta replaces the events it
+ * names and appends new ones; when nothing changed the old object is kept, so
+ * views built from it are not recomputed on every poll.
+ */
+export function mergeTranscript(prev: Transcript | null | undefined, next: Transcript): Transcript {
+  if (!next.delta || !prev) return next;
+  const agentsSame = JSON.stringify(prev.agents) === JSON.stringify(next.agents);
+  const historySame = JSON.stringify(prev.approval_history ?? []) === JSON.stringify(next.approval_history ?? []);
+  if (next.events.length === 0 && agentsSame && historySame) {
+    return prev.cursor === next.cursor ? prev : { ...prev, cursor: next.cursor };
+  }
+  let events = prev.events;
+  if (next.events.length > 0) {
+    const at = new Map(prev.events.map((e, i) => [e.id, i]));
+    events = prev.events.slice();
+    for (const e of next.events) {
+      const i = at.get(e.id);
+      if (i === undefined) events.push(e);
+      else events[i] = e;
+    }
+  }
+  return {
+    agents: agentsSame ? prev.agents : next.agents,
+    events,
+    approval_history: historySame ? prev.approval_history : next.approval_history,
+    cursor: next.cursor,
   };
 }
 

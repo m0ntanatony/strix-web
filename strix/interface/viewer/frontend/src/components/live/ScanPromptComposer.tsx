@@ -83,7 +83,9 @@ export function ScanPromptComposer({
     if (!web || isModal || offline) return;
     let cancelled = false;
     const load = () =>
-      fetchLiveAgents()
+      document.hidden
+        ? undefined
+        : fetchLiveAgents()
         .then((list) => !cancelled && setLive(list))
         .catch(() => undefined);
     void load();

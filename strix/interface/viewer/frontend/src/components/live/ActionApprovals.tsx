@@ -28,12 +28,14 @@ export function ActionApprovalsProvider({ runName, enabled, transcript, children
     let timer: ReturnType<typeof setTimeout>;
     async function poll() {
       try {
+        // A background tab asks again when it is looked at.
+        if (document.hidden) return;
         const next = await fetchApprovals(runName);
         if (!cancelled) { setState(next); setLoadError(null); }
       } catch {
         if (!cancelled) setLoadError("Could not load action approvals. Try again.");
       } finally {
-        if (!cancelled) timer = setTimeout(poll, 2000);
+        if (!cancelled) timer = setTimeout(poll, 3000);
       }
     }
     void poll();

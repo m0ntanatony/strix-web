@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import sys
 import threading
@@ -18,7 +19,7 @@ from strix.config import loader
 from strix.core.agents import AgentCoordinator
 from strix.interface.scan_setup import _requested_run_name
 from strix.interface.web import scope as scope_module
-from strix.interface.web import settings_store
+from strix.interface.web import settings_store, transcripts
 from strix.interface.web.auth import WebAuth, hash_password
 from strix.interface.web.control import (
     ControlUnavailableError,
@@ -1160,3 +1161,91 @@ def test_the_engines_own_exit_reason_wins_over_the_log(web: tuple[Client, WebSta
     client.login()
     _, run, _ = client.request("/api/run?run=broke_run")
     assert run["web"]["stop_reason"]["title"] == "Spending limit reached"
+
+
+# -- load: transcripts, payload size --------------------------------------------
+
+
+def test_transcripts_are_rebuilt_only_when_files_change_and_sent_as_deltas(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(transcripts, "_MIN_REBUILD_SECONDS", 0.0)
+    run_dir = _make_run(tmp_path, "r")
+    db = run_dir / ".state" / "agents.db"
+    events = [{"id": "e-1", "type": "chat", "data": {"content": "hi"}}]
+    builds: list[int] = []
+
+    def build(_: Path) -> dict[str, Any]:
+        builds.append(1)
+        copied = [dict(e) for e in events]
+        return {"agents": [{"id": "a"}], "events": copied, "approval_history": []}
+
+    cache = transcripts.TranscriptCache(build)
+    first = cache.payload(run_dir)
+    assert first["delta"] is False
+    assert [e["id"] for e in first["events"]] == ["e-1"]
+    # Nothing on disk changed: no rebuild, and a poller gets an empty delta.
+    again = cache.payload(run_dir, first["cursor"])
+    assert len(builds) == 1
+    assert again == {**again, "delta": True, "events": [], "cursor": first["cursor"]}
+
+    # One event changes, one is new: only those two go out.
+    events[0]["data"] = {"content": "hi there"}
+    events.append({"id": "e-2", "type": "tool", "data": {}})
+    db.write_bytes(b"changed")
+    changed = cache.payload(run_dir, first["cursor"])
+    assert len(builds) == 2
+    assert changed["delta"] is True
+    assert [e["id"] for e in changed["events"]] == ["e-1", "e-2"]
+    assert changed["events"][0]["data"]["content"] == "hi there"
+    assert cache.payload(run_dir, changed["cursor"])["events"] == []
+
+    # A cursor from another run, a restart or a future generation gets everything.
+    future = first["cursor"].rsplit(".", 1)[0] + ".99"
+    for stale in ("junk", "deadbeef.0000.1", future):
+        full = cache.payload(run_dir, stale)
+        assert full["delta"] is False
+        assert len(full["events"]) == 2
+
+
+def test_run_payload_drops_the_per_request_usage_log(web: tuple[Client, WebState]) -> None:
+    client, state = web
+    client.login()
+    run_dir = _make_run(state.data_dir, "usage-run")
+    record = json.loads((run_dir / "run.json").read_text())
+    entry = {"input_tokens": 10, "output_tokens": 2}
+    record["llm_usage"] = {
+        "requests": 2,
+        "input_tokens": 20,
+        "request_usage_entries": [entry, entry],
+        "agents": [
+            {"agent_id": "a", "model": "m", "requests": 2, "request_usage_entries": [entry]}
+        ],
+    }
+    (run_dir / "run.json").write_text(json.dumps(record))
+    status, payload = client.get("/api/run?run=usage-run")
+    assert status == 200
+    usage = payload["llm_usage"]
+    assert usage["requests"] == 2
+    assert usage["input_tokens"] == 20
+    assert "request_usage_entries" not in usage
+    assert usage["agents"] == [{"agent_id": "a", "model": "m", "requests": 2}]
+
+
+def test_large_json_is_gzipped_for_clients_that_accept_it(web: tuple[Client, WebState]) -> None:
+    client, state = web
+    client.login()
+    run_dir = _make_run(state.data_dir, "big-run")
+    findings = [{"id": f"v{i}", "title": "X" * 200, "severity": "low"} for i in range(50)]
+    (run_dir / "vulnerabilities.json").write_text(json.dumps(findings))
+
+    status, raw, headers = client.request(
+        "/api/vulnerabilities?run=big-run", headers={"Accept-Encoding": "gzip"}
+    )
+    assert status == 200
+    assert headers.get("Content-Encoding") == "gzip"
+    assert len(json.loads(gzip.decompress(raw))) == 50
+    # Without the header the body is plain JSON, as before.
+    status, plain, headers = client.request("/api/vulnerabilities?run=big-run")
+    assert "Content-Encoding" not in headers
+    assert len(plain) == 50
