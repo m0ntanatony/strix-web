@@ -15,6 +15,7 @@ import {
   Search,
   Server,
   Settings2,
+  Sparkles,
   Square,
   Trash2,
 } from "lucide-react";
@@ -26,10 +27,13 @@ import {
   fetchLabDeployLog,
   fetchLabProject,
   fetchLabRefs,
+  fetchLabSetup,
   labProjectAction,
   launchLab,
   resolveLabAdvisory,
   setLabWatch,
+  startLabSetup,
+  stopLabSetup,
   teardownLab,
   updateLabProject,
   type LabAdvisory,
@@ -41,6 +45,7 @@ import {
   type LabProject,
   type LabRef,
   type LabRun,
+  type LabSetupStatus,
 } from "@/data/serverSource";
 import { inputClass } from "@/components/web/LaunchScanView";
 import { cn } from "@/lib/utils";
@@ -244,6 +249,16 @@ function SetupTab({ project, refs, reload }: { project: LabProject; refs: Refs |
       .map(([k, v]) => `${k}=${v}`)
       .join("\n")
   );
+  const [recipeText, setRecipeText] = useState(project.deploy.recipe?.compose ?? "");
+  const recipeStamp = project.deploy.recipe?.generated_at ?? "";
+  useEffect(() => {
+    // The setup agent wrote a new deployment: show it.
+    if (!recipeStamp) return;
+    setRecipeText(project.deploy.recipe?.compose ?? "");
+    setEntry(project.deploy.entry_service ?? "");
+    setPort(project.deploy.port ? String(project.deploy.port) : "");
+    setMode(project.deploy.mode);
+  }, [recipeStamp]);
   const [autoTeardown, setAutoTeardown] = useState(project.deploy.auto_teardown !== false);
   const [host, setHost] = useState(project.deploy.host ?? "");
   const [hosts, setHosts] = useState<LabHost[]>([]);
@@ -300,11 +315,15 @@ function SetupTab({ project, refs, reload }: { project: LabProject; refs: Refs |
         env,
         auto_teardown: autoTeardown,
         host: host || null,
+        ...(mode === "auto" && project.deploy.recipe && recipeText !== project.deploy.recipe.compose
+          ? { recipe: { ...project.deploy.recipe, compose: recipeText, edited: true, verified: false } }
+          : {}),
       },
     });
     setSaving(false);
     setMessage(res.ok ? { ok: true, text: "Saved." } : { ok: false, text: res.error });
     void reload();
+    return res.ok;
   };
 
   const deployments = Object.entries(project.deployments ?? {});
@@ -317,6 +336,7 @@ function SetupTab({ project, refs, reload }: { project: LabProject; refs: Refs |
             [
               ["compose", "Compose file", "Run the project's docker-compose file."],
               ["image", "Docker image", "Run a published image of the project."],
+              ["auto", "Set up with AI", "The model reads the docs and writes the deployment."],
               ["none", "Source only", "No running app; agents read the code."],
             ] as const
           ).map(([value, label, hint]) => (
@@ -425,6 +445,21 @@ function SetupTab({ project, refs, reload }: { project: LabProject; refs: Refs |
           </div>
         )}
 
+        {mode === "auto" && (
+          <AutoSetup
+            project={project}
+            refs={refs}
+            reload={reload}
+            recipeText={recipeText}
+            setRecipeText={setRecipeText}
+            entry={entry}
+            setEntry={setEntry}
+            port={port}
+            setPort={setPort}
+            saveFirst={save}
+          />
+        )}
+
         {mode !== "none" && (
           <>
             <Field
@@ -516,6 +551,206 @@ function SetupTab({ project, refs, reload }: { project: LabProject; refs: Refs |
         )}
       </Card>
     </div>
+  );
+}
+
+const SETUP_TONE: Record<string, "emerald" | "amber" | "red" | "neutral"> = {
+  running: "amber",
+  done: "emerald",
+  failed: "red",
+  stopped: "neutral",
+};
+
+function AutoSetup({
+  project,
+  refs,
+  reload,
+  recipeText,
+  setRecipeText,
+  entry,
+  setEntry,
+  port,
+  setPort,
+  saveFirst,
+}: {
+  project: LabProject;
+  refs: Refs | null;
+  reload: () => Promise<void>;
+  recipeText: string;
+  setRecipeText: (v: string) => void;
+  entry: string;
+  setEntry: (v: string) => void;
+  port: string;
+  setPort: (v: string) => void;
+  saveFirst: () => Promise<boolean>;
+}) {
+  const recipe = project.deploy.recipe ?? null;
+  const setupState = project.setup?.state;
+  const running = setupState === "running";
+  const [ref, setRef] = useState("");
+  const [hint, setHint] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [status, setStatus] = useState<LabSetupStatus | null>(null);
+  const [showLog, setShowLog] = useState(false);
+
+  useEffect(() => {
+    if (!running && !showLog && !setupState) return;
+    let cancelled = false;
+    const pull = () =>
+      fetchLabSetup(project.id)
+        .then((s) => !cancelled && setStatus(s))
+        .catch(() => undefined);
+    void pull();
+    const timer = running ? window.setInterval(pull, 2000) : undefined;
+    return () => {
+      cancelled = true;
+      if (timer) window.clearInterval(timer);
+    };
+  }, [project.id, running, showLog, setupState]);
+
+  const start = async (repair: boolean) => {
+    setBusy(true);
+    setError(null);
+    // The agent deploys with the saved host and environment: save edits first.
+    if (!(await saveFirst())) {
+      setBusy(false);
+      return;
+    }
+    const res = await startLabSetup(project.id, { ref: ref || undefined, hint: hint || undefined, repair });
+    setBusy(false);
+    if (!res.ok) setError(res.error);
+    else setShowLog(true);
+    void reload();
+  };
+
+  const state = status?.state ?? setupState;
+  return (
+    <div className="space-y-4 rounded-lg border border-white/[0.08] p-3">
+      <p className="text-[12px] text-[#777]">
+        The configured model reads the README, install docs and build files, writes a compose file that builds this
+        version from source, and deploys it in a <span className="font-mono">setup</span> slot. When the build or the
+        app fails, it reads the logs and tries again, up to 5 times. The result is checked like any compose file:
+        nothing privileged, nothing from the host.
+      </p>
+      <div className="grid gap-3 sm:grid-cols-3">
+        <Field label="Version to set up">
+          <RefPicker refs={refs} value={ref} onChange={setRef} />
+        </Field>
+        <Field label="Hint for the model (optional)" className="sm:col-span-2">
+          <input
+            value={hint}
+            onChange={(e) => setHint(e.target.value)}
+            className={inputClass}
+            placeholder="Use the docker/ folder; the admin UI is on /admin; skip the mail server"
+          />
+        </Field>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        {running ? (
+          <SmallButton
+            tone="danger"
+            icon={Square}
+            busy={busy}
+            onClick={async () => {
+              setBusy(true);
+              await stopLabSetup(project.id);
+              setBusy(false);
+              void reload();
+            }}
+          >
+            Stop
+          </SmallButton>
+        ) : (
+          <>
+            <SmallButton icon={Sparkles} busy={busy} disabled={busy} onClick={() => void start(false)}>
+              {recipe ? "Generate again" : "Generate deployment"}
+            </SmallButton>
+            {recipe && (
+              <SmallButton icon={RefreshCw} disabled={busy} onClick={() => void start(true)}>
+                Fix the current one
+              </SmallButton>
+            )}
+          </>
+        )}
+        {state && (
+          <Badge tone={SETUP_TONE[state] ?? "neutral"}>
+            {running && <Loader2 className="h-3 w-3 animate-spin" />}
+            {state === "running" ? `working${status?.attempts ? `, deploy ${status.attempts}` : ""}` : state}
+          </Badge>
+        )}
+        {state && (
+          <button onClick={() => setShowLog((v) => !v)} className="text-[12px] text-[#888] hover:text-white">
+            {showLog ? "Hide agent log" : "Agent log"}
+          </button>
+        )}
+      </div>
+      {error && <p className="text-[13px] text-red-400">{error}</p>}
+      {!running && status?.error && <p className="text-[13px] text-red-400">{status.error}</p>}
+      {showLog && <AgentLog text={status?.log ?? "Loading…"} />}
+
+      {recipe ? (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center gap-2 text-[12px] text-[#888]">
+            <span className="font-medium text-[#ccc]">Generated deployment</span>
+            {recipe.verified ? (
+              <Badge tone="emerald">worked{recipe.for_sha ? ` on ${recipe.for_sha.slice(0, 12)}` : ""}</Badge>
+            ) : (
+              <Badge tone="amber">{recipe.edited ? "edited, not tried yet" : "not working yet"}</Badge>
+            )}
+            {recipe.model && <span>by {recipe.model}</span>}
+          </div>
+          {recipe.credentials && (
+            <p className="text-[13px] text-[#ccc]">
+              Login: <span className="font-mono text-sky-300">{recipe.credentials}</span>{" "}
+              <span className="text-[12px] text-[#666]">(scans are told this)</span>
+            </p>
+          )}
+          {recipe.notes && <p className="whitespace-pre-wrap text-[12px] text-[#888]">{recipe.notes}</p>}
+          <div className="grid gap-3 sm:grid-cols-3">
+            <Field label="Entry service">
+              <input value={entry} onChange={(e) => setEntry(e.target.value)} className={inputClass} />
+            </Field>
+            <Field label="Port inside the container">
+              <input value={port} onChange={(e) => setPort(e.target.value)} className={inputClass} />
+            </Field>
+          </div>
+          <Field label="Compose file" hint="Paths are relative to the repository. Edit and Save to use your changes.">
+            <textarea
+              value={recipeText}
+              onChange={(e) => setRecipeText(e.target.value)}
+              rows={Math.min(24, Math.max(8, recipeText.split("\n").length + 1))}
+              spellCheck={false}
+              className={cn(inputClass, "font-mono text-[12px]")}
+              disabled={running}
+            />
+          </Field>
+        </div>
+      ) : (
+        !running && <p className="text-[13px] text-[#666]">No deployment generated yet.</p>
+      )}
+    </div>
+  );
+}
+
+function AgentLog({ text }: { text: string }) {
+  const [box, setBox] = useState<HTMLPreElement | null>(null);
+  const [follow, setFollow] = useState(true);
+  useEffect(() => {
+    // Follow the end while it grows, unless the reader scrolled up.
+    if (box && follow) box.scrollTop = box.scrollHeight;
+  }, [box, text, follow]);
+  return (
+    <pre
+      ref={setBox}
+      onScroll={(e) => {
+        const el = e.currentTarget;
+        setFollow(el.scrollHeight - el.scrollTop - el.clientHeight < 40);
+      }}
+      className="max-h-80 overflow-auto whitespace-pre-wrap rounded-md bg-black p-2 font-mono text-[11px] text-[#aaa] scrollbar-thin"
+    >
+      {text || "(empty)"}
+    </pre>
   );
 }
 

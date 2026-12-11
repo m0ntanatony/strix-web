@@ -856,17 +856,28 @@ class Deployer:
             doc = image_compose(str(deploy["image"]), env)
             entry: str | None = "app"
         else:
-            compose_file = deploy.get("compose_file")
-            if not compose_file:
-                raise LabError("Pick the compose file to deploy.")
-            source = (tree / compose_file).resolve()
-            if tree.resolve() not in source.parents or not source.is_file():
-                raise LabError(f"{compose_file} does not exist in this version.")
+            if deploy.get("mode") == "auto":
+                # The setup agent's compose document lives with the lab, not in
+                # the repository; relative paths in it mean the version's tree.
+                text = str((deploy.get("recipe") or {}).get("compose") or "")
+                if not text.strip():
+                    raise LabError("There is no generated deployment yet. Generate one in Setup.")
+                source = self.logs_dir / f"{project['id']}-{slot}.recipe.yaml"
+                source.write_text(text, encoding="utf-8")
+                compose_file, project_dir = "the generated compose file", tree
+            else:
+                compose_file = str(deploy.get("compose_file") or "")
+                if not compose_file:
+                    raise LabError("Pick the compose file to deploy.")
+                source = (tree / compose_file).resolve()
+                if tree.resolve() not in source.parents or not source.is_file():
+                    raise LabError(f"{compose_file} does not exist in this version.")
+                project_dir = source.parent
             # Interpolation sees only the operator's variables, never the
             # server's own environment (API keys, the web password).
             code, output = self.run(
                 ["docker", "compose", "-p", compose_project(project["id"], slot), "-f",
-                 str(source), "--project-directory", str(source.parent), "config",
+                 str(source), "--project-directory", str(project_dir), "config",
                  "--format", "json"],
                 _CMD_TIMEOUT, env, None,
             )  # fmt: skip

@@ -39,6 +39,7 @@ def _project_summary(lab: Lab, project: dict[str, Any]) -> dict[str, Any]:
         "error": project.get("error"),
         "default_branch": project.get("default_branch"),
         "deploy_mode": (project.get("deploy") or {}).get("mode"),
+        "setup_state": (project.get("setup") or {}).get("state"),
         "host": (project.get("deploy") or {}).get("host"),
         "deployments": {
             slot: {k: d.get(k) for k in ("state", "sha", "url", "error")}
@@ -144,6 +145,8 @@ def handle_get(lab: Lab, path: str, query: dict[str, list[str]]) -> Response:
                 "runs": _project_runs(lab, project_id),
                 "disk": _disk(lab),
             }
+        if path == "/api/lab/setup":
+            return HTTPStatus.OK, lab.setup.status(project_id)
         if path == "/api/lab/refs":
             return HTTPStatus.OK, lab.projects.list_refs(project_id)
         if path == "/api/lab/compose":
@@ -189,7 +192,14 @@ def handle_post(lab: Lab, watcher: Watcher, path: str, body: dict[str, Any]) -> 
                     target=lab.deployer.detect_port, args=(project_id,), daemon=True
                 ).start()
             return HTTPStatus.OK, {"ok": True, "project": project}
+        if path == "/api/lab/setup/start":
+            return HTTPStatus.OK, {"ok": True, "setup": lab.setup.start(project_id, body)}
+        if path == "/api/lab/setup/stop":
+            lab.setup.stop(project_id)
+            return HTTPStatus.OK, {"ok": True}
         if path == "/api/lab/projects/delete":
+            if lab.setup.running(project_id):
+                return HTTPStatus.CONFLICT, {"error": "Stop the setup agent first."}
             lab.projects.delete(project_id)
             return HTTPStatus.OK, {"ok": True}
         if path == "/api/lab/projects/reclone":

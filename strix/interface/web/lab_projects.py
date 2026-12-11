@@ -47,7 +47,7 @@ _SLOT_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")
 _ENV_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 _GIT_TIMEOUT = 600
 _HISTORY_MAX = 50
-DEPLOY_MODES = ("compose", "image", "none")
+DEPLOY_MODES = ("compose", "image", "auto", "none")
 _COMPOSE_NAMES = re.compile(r"^(docker-)?compose(\.[\w-]+)*\.ya?ml$", re.IGNORECASE)
 _COMPOSE_SKIP_DIRS = {".git", "node_modules", "vendor", "third_party", ".venv", "dist", "build"}
 
@@ -654,6 +654,8 @@ def _clean_deploy(body: dict[str, Any]) -> dict[str, Any]:
         out["image"] = image
     if "env" in body:
         out["env"] = parse_env(body.get("env"))
+    if "recipe" in body:
+        out["recipe"] = clean_recipe(body.get("recipe"))
     if "auto_teardown" in body:
         out["auto_teardown"] = bool(body.get("auto_teardown"))
     if "host" in body:
@@ -661,6 +663,29 @@ def _clean_deploy(body: dict[str, Any]) -> dict[str, Any]:
         if host and not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", host):
             raise LabError("Invalid host name.")
         out["host"] = host
+    return out
+
+
+_MAX_RECIPE_CHARS = 64_000
+
+
+def clean_recipe(raw: Any) -> dict[str, Any] | None:
+    """A generated (or hand-edited) deployment: compose text plus what it says about itself."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise LabError("The deployment recipe must be an object.")
+    compose = str(raw.get("compose") or "").replace("\r\n", "\n")
+    if len(compose) > _MAX_RECIPE_CHARS:
+        raise LabError(f"The compose document is limited to {_MAX_RECIPE_CHARS} characters.")
+    out: dict[str, Any] = {"compose": compose}
+    for key, limit in (("notes", 4000), ("credentials", 1000), ("for_sha", 40), ("model", 200),
+                       ("generated_at", 40)):  # fmt: skip
+        value = raw.get(key)
+        if isinstance(value, str) and value.strip():
+            out[key] = value.strip()[:limit]
+    out["verified"] = bool(raw.get("verified"))
+    out["edited"] = bool(raw.get("edited"))
     return out
 
 

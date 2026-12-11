@@ -64,54 +64,11 @@ def _strip_fences(text: str) -> str:
     return text[start : end + 1] if start != -1 and end > start else text
 
 
-def _response_text(response: Any) -> str:
-    chunks: list[str] = []
-    for item in getattr(response, "output", None) or []:
-        for part in getattr(item, "content", None) or []:
-            text = getattr(part, "text", None)
-            if isinstance(text, str):
-                chunks.append(text)
-    return "".join(chunks)
-
-
 async def _ask_model(text: str) -> dict[str, Any]:
-    from agents.models.interface import ModelTracing
+    from strix.interface.web import llm
 
-    from strix.config import load_settings
-    from strix.config.models import StrixProvider, configure_sdk_model_defaults
-    from strix.core.inputs import make_model_settings
-
-    settings = load_settings()
-    model_name = (settings.llm.model or "").strip()
-    if not model_name:
-        raise RuntimeError("No model configured (STRIX_LLM).")
-    configure_sdk_model_defaults(settings)
-    model = StrixProvider().get_model(model_name)
-    request_settings = make_model_settings(
-        None,
-        model_name=model_name,
-        request_timeout=settings.llm.timeout,
-        prompt_cache=False,
-        extra_headers=settings.llm.extra_headers,
-        extra_body=settings.llm.extra_body,
-        has_tools=False,
-    )
-    response = await asyncio.wait_for(
-        model.get_response(
-            system_instructions=_SYSTEM_PROMPT,
-            input=f"Program scope text:\n\n<<<\n{text}\n>>>",
-            model_settings=request_settings,
-            tools=[],
-            output_schema=None,
-            handoffs=[],
-            tracing=ModelTracing.DISABLED,
-            previous_response_id=None,
-            conversation_id=None,
-            prompt=None,
-        ),
-        timeout=max(settings.llm.timeout, 60),
-    )
-    data = json.loads(_strip_fences(_response_text(response)))
+    reply = await llm.ask(_SYSTEM_PROMPT, f"Program scope text:\n\n<<<\n{text}\n>>>")
+    data = json.loads(_strip_fences(reply))
     if not isinstance(data, dict):
         raise TypeError("model did not return a JSON object")
     return data

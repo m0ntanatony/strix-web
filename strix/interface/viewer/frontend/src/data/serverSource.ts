@@ -1027,7 +1027,32 @@ export async function deleteIssueComment(
 
 // -- Research lab (web UI) ------------------------------------------------------
 
-export type LabDeployMode = "compose" | "image" | "none";
+export type LabDeployMode = "compose" | "image" | "auto" | "none";
+
+/** A deployment the setup agent wrote (or the operator edited). */
+export interface LabRecipe {
+  compose: string;
+  notes?: string;
+  credentials?: string;
+  for_sha?: string;
+  model?: string;
+  generated_at?: string;
+  /** It deployed and answered at least once. */
+  verified: boolean;
+  edited?: boolean;
+}
+
+export interface LabSetupStatus {
+  state?: "running" | "done" | "failed" | "stopped";
+  ref?: string;
+  sha?: string;
+  started_at?: string;
+  finished_at?: string | null;
+  error?: string | null;
+  attempts?: number;
+  hint?: string | null;
+  log: string;
+}
 
 export interface LabDeployment {
   slot?: string;
@@ -1075,7 +1100,9 @@ export interface LabProject {
     host?: string | null;
     detected_for?: string | null;
     exposed_ports?: string[];
+    recipe?: LabRecipe | null;
   };
+  setup?: Omit<LabSetupStatus, "log">;
   deployments: Record<string, LabDeployment>;
   watch: {
     enabled: boolean;
@@ -1209,6 +1236,21 @@ export async function labProjectAction(
 
 export async function deployLab(id: string, slot: string, ref: string): Promise<ActionResult> {
   return toResult(await postJson("/api/lab/deploy", { id, slot, ref }), "deploy_failed");
+}
+
+export async function fetchLabSetup(id: string): Promise<LabSetupStatus> {
+  return (await getJson(`/api/lab/setup?id=${encodeURIComponent(id)}`)) as LabSetupStatus;
+}
+
+export async function startLabSetup(
+  id: string,
+  options: { ref?: string; hint?: string; repair?: boolean }
+): Promise<ActionResult> {
+  return toResult(await postJson("/api/lab/setup/start", { id, ...options }), "setup_failed");
+}
+
+export async function stopLabSetup(id: string): Promise<ActionResult> {
+  return toResult(await postJson("/api/lab/setup/stop", { id }), "stop_failed");
 }
 
 export async function teardownLab(id: string, slot: string): Promise<ActionResult> {

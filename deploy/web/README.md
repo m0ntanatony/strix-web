@@ -107,6 +107,25 @@ rebuilds.
 - **Projects:** Lab → **Add a project** takes a git URL. The lab clones it and
   runs the versions you pick on a private Docker network that only the scan's
   sandbox joins.
+- **How the app runs** (project → Setup): the project's compose file, a
+  published Docker image, **Set up with AI**, or source only.
+- **Set up with AI** is for projects with no compose file or image that works.
+  1. The model configured in Settings reads the README, the install docs and
+     the build files, and writes a compose file that builds the chosen version
+     from source.
+  2. The lab deploys it in a `setup` slot. When the build fails, the app
+     crashes, or nothing answers on the port, the model gets the logs, can read
+     more files, and tries again: up to 5 times (`STRIX_LAB_AUTODEPLOY_ATTEMPTS`).
+  3. Once the app answers, the compose file is saved with the project and used
+     for every version, and scans are told the login it set up.
+
+  You can give a hint, ask it to fix the current file after a new version
+  broke it, or edit the file yourself and Save. The model only reads files and
+  writes the compose file; it runs nothing itself. Its file goes through the
+  same checks as a repository's compose file: no privileged containers, host
+  network, Docker socket or mounts outside the repository. Text in the
+  repository can try to steer the model, and those checks are what limit the
+  result.
 - **Lab hosts:** to run apps on another Linux machine with Docker, open Lab →
   **Lab hosts** → **Add a host**.
   1. Run the commands shown there on the machine. They create a `strixlab`

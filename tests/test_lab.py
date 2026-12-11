@@ -18,6 +18,7 @@ from strix.interface.web import lab_advisory
 from strix.interface.web.auth import WebAuth
 from strix.interface.web.jobs import JobManager
 from strix.interface.web.lab import Lab
+from strix.interface.web.lab_autodeploy import check_compose, parse_reply
 from strix.interface.web.lab_deploy import (
     DeployRefusedError,
     image_compose,
@@ -310,6 +311,14 @@ class FakeDocker:
             path = Path(argv[argv.index("-f") + 1])
             doc = yaml.safe_load(path.read_text())
             doc["name"] = argv[argv.index("-p") + 1]
+            # Like docker compose: build contexts resolve against the project directory.
+            base = Path(argv[argv.index("--project-directory") + 1])
+            for spec in (doc.get("services") or {}).values():
+                build = spec.get("build")
+                if isinstance(build, str):
+                    build = spec["build"] = {"context": build}
+                if isinstance(build, dict):
+                    build["context"] = str((base / build.get("context", ".")).resolve())
             return 0, json.dumps(doc)
         if "ps" in argv:
             return 0, json.dumps({"Service": "web", "State": "running"}) + "\n"
@@ -791,3 +800,104 @@ def test_compose_detection_marks_supporting_services(
     files = {c["file"]: {s["name"]: s["infra"] for s in c["services"]} for c in found["candidates"]}
     assert files["docker-compose.dev.yml"] == {"postgres": True, "mysql": True}
     assert files["docker-compose.yml"] == {"web": False, "db": True}
+
+
+def test_the_setup_agent_reads_the_docs_and_deploys_until_it_works(
+    lab_web: tuple[Client, WebState, FakeDocker], tmp_path: Path
+) -> None:
+    client, state, docker = lab_web
+    repo = tmp_path / "noapp"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _commit(
+        repo,
+        {
+            "README.md": "Run `npm start`; it listens on 3000 and needs Postgres.\n",
+            "package.json": "{}",
+        },
+        "initial",
+    )
+    good = (
+        "services:\n"
+        "  web:\n"
+        "    build:\n"
+        "      context: .\n"
+        "      dockerfile_inline: |\n"
+        "        FROM node:20\n"
+        "        COPY . /app\n"
+        '        CMD ["npm", "start"]\n'
+        "    ports: ['3000:3000']\n"
+        "  db:\n"
+        "    image: postgres:16\n"
+    )
+    replies = [
+        '{"thought": "Docs first.", "action": "read", "paths": ["README.md", "../../etc/passwd"]}',
+        '{"action": "deploy", "entry_service": "api", "port": 3000}\n```yaml\n' + good + "```",
+        '{"action": "deploy", "entry_service": "web", "port": 3000}\n```yaml\n'
+        + good.replace("  db:\n", "    privileged: true\n  db:\n")
+        + "```",
+        "I think the yaml is fine now",
+        '```json\n{"action": "deploy", "entry_service": "web", "port": 3000, '
+        '"credentials": "admin / lab-pass", "notes": "Node 20 build, Postgres 16."}\n```\n'
+        "```yaml\n" + good + "```",
+    ]
+    seen: list[list[dict[str, str]]] = []
+
+    def model(system: str, messages: list[dict[str, str]]) -> str:
+        assert "setup agent" in system
+        seen.append([dict(m) for m in messages])
+        return replies[len(seen) - 1]
+
+    state.lab.setup._ask = model
+    status, payload = client.post("/api/lab/projects/create", {"repo_url": str(repo)})
+    assert status == 200, payload
+    project_id = payload["project"]["id"]
+    _wait(lambda: client.get(f"/api/lab/project?id={project_id}")[1]["project"]["state"] == "ready")
+
+    status, payload = client.post("/api/lab/setup/start", {"id": project_id})
+    assert status == 200, payload
+    assert client.post("/api/lab/setup/start", {"id": project_id})[0] == 400  # one at a time
+    state.lab.setup.wait(project_id, 30)
+    _, setup = client.get(f"/api/lab/setup?id={project_id}")
+    assert setup["state"] == "done", setup["log"]
+    assert setup["attempts"] == 2  # the missing service never reached Docker
+
+    # The survey showed the docs; a read outside the repository was refused.
+    assert "listens on 3000" in seen[0][0]["content"]
+    assert "outside the repository" in seen[1][-1]["content"]
+    assert "is not one of the services" in seen[2][-1]["content"]
+    assert "privileged" in seen[3][-1]["content"]
+    assert "ONE JSON object" in seen[4][-1]["content"]
+    assert "deploy attempt 2/5" in setup["log"]
+
+    _, project = client.get(f"/api/lab/project?id={project_id}")
+    deploy = project["project"]["deploy"]
+    assert (deploy["mode"], deploy["entry_service"], deploy["port"]) == ("auto", "web", 3000)
+    assert deploy["recipe"]["verified"] is True
+    assert deploy["recipe"]["credentials"] == "admin / lab-pass"
+    assert project["project"]["deployments"]["setup"]["state"] == "up"
+    config = [c for c in docker.calls if "config" in c][-1]
+    tree = project["project"]["deployments"]["setup"]["tree"]
+    assert config[config.index("--project-directory") + 1] == tree
+    assert config[config.index("-f") + 1].endswith(f"{project_id}-setup.recipe.yaml")
+
+    # Scans are told the login the agent set up.
+    sha = project["project"]["deployments"]["setup"]["sha"]
+    where = state.lab._where(
+        project["project"],
+        {"slots": {"target": sha}, "urls": {"target": "http://x"}, "deployed": True},
+    )
+    assert "Login set up by the lab: admin / lab-pass" in where
+
+
+def test_setup_agent_replies_are_parsed_leniently() -> None:
+    action = parse_reply(
+        'Sure!\n{"action": "deploy", "entry_service": "a", "port": "80"}\n'
+        "```yml\nservices: {a: {image: x}}\n```"
+    )
+    assert action["compose"].strip() == "services: {a: {image: x}}"
+    assert check_compose(action["compose"], "a", action["port"]) == ("a", 80)
+    with pytest.raises(ValueError, match="no services"):
+        check_compose("version: '3'", "a", 80)
+    with pytest.raises(ValueError, match="port"):
+        check_compose("services: {a: {image: x}}", "a", "http")

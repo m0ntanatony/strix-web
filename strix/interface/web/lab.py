@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any
 
 from strix.interface.web import lab_advisory
 from strix.interface.web.jobs import LaunchError, LaunchRequest
+from strix.interface.web.lab_autodeploy import SetupAgent
 from strix.interface.web.lab_deploy import Deployer, network_name, run_command
 from strix.interface.web.lab_hosts import LabHosts
 from strix.interface.web.lab_projects import LabError, Projects, same_repo
@@ -71,12 +72,14 @@ class Lab:
         runner: Any = None,
         allow_local_repos: bool | None = None,
         advisory_fetch: Any = None,
+        setup_ask: Any = None,
     ) -> None:
         self.data_dir = data_dir
         self.jobs = jobs
         self.projects = Projects(data_dir, allow_local_repos=allow_local_repos)
         self.hosts = LabHosts(data_dir, runner or run_command)
         self.deployer = Deployer(self.projects, runner, self.hosts)
+        self.setup = SetupAgent(self.projects, self.deployer, ask=setup_ask)
         self.advisory_fetch = advisory_fetch
         jobs.preparer = self.prepare
         jobs.exit_hooks.append(self.on_scan_exit)
@@ -332,6 +335,8 @@ class Lab:
             raise LabError("Finish the deployment settings: compose file and entry service.")
         if mode == "image" and not deploy.get("image"):
             raise LabError("Finish the deployment settings: the image to run.")
+        if mode == "auto" and not ((deploy.get("recipe") or {}).get("compose")):
+            raise LabError("Generate the deployment first (Setup -> Set up with AI).")
         return mode != "none"
 
     def _lab_meta(
@@ -388,6 +393,12 @@ class Lab:
             url = lab["urls"].get(slot)
             running = f"running at {url}" if url else "not deployed (source only)"
             lines.append(f"- {label} at commit {sha[:12]}: source checkout '{tree}', {running}")
+        recipe = (project.get("deploy") or {}).get("recipe") or {}
+        if lab["deployed"] and (project.get("deploy") or {}).get("mode") == "auto":
+            if recipe.get("credentials"):
+                lines.append(f"Login set up by the lab: {_clip(str(recipe['credentials']), 500)}")
+            if recipe.get("notes"):
+                lines.append(f"How the lab set it up: {_clip(str(recipe['notes']), 1500)}")
         if not lab["deployed"]:
             lines.append(
                 "No instance is deployed. Where a finding needs a running app, build and run the "
