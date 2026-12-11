@@ -23,6 +23,7 @@ def _do_finish(
     technical_analysis: str,
     recommendations: str,
     agent_graph: dict[str, Any],
+    unresolved_justification: str | None = None,
 ) -> dict[str, Any]:
     if parent_id is not None:
         return {
@@ -62,6 +63,7 @@ def _do_finish(
             methodology=methodology.strip(),
             technical_analysis=technical_analysis.strip(),
             recommendations=recommendations.strip(),
+            unresolved_justification=unresolved_justification,
         )
         vuln_count = len(report_state.vulnerability_reports)
         coverage_summary = _coverage_summary(agent_graph)
@@ -81,6 +83,67 @@ def _do_finish(
         }
         result.update(coverage_summary)
         return result
+
+
+def _open_work(agent_graph: dict[str, Any]) -> dict[str, Any]:
+    """Work the ledger still calls open, as a refusal payload (empty when there is none).
+
+    These are the two things the runtime can see the root agent leaving behind:
+    surfaces an agent parked as ``needs_follow_up``, and risk classes an agent
+    was equipped for but no row ever mentions. Both mean the report would
+    publish unexamined ground as if it were clean.
+    """
+    from strix.report.coverage import agents_from_graph, skill_coverage_gaps
+    from strix.tools.coverage.tools import get_coverage_entries
+
+    entries = get_coverage_entries()
+    unresolved = [e for e in entries if e.get("outcome") == "needs_follow_up"]
+    gaps = skill_coverage_gaps(entries, agents_from_graph(agent_graph))
+    if not unresolved and not gaps:
+        return {}
+    open_work: dict[str, Any] = {}
+    if unresolved:
+        open_work["unresolved_surfaces"] = [
+            {
+                # The id update_coverage takes, so the row can be closed.
+                "entry_id": e.get("entry_id", ""),
+                "surface": e.get("surface", ""),
+                "risk_area": e.get("risk_area", ""),
+                "evidence": str(e.get("evidence", ""))[:300],
+            }
+            for e in unresolved
+        ]
+    if gaps:
+        open_work["unexamined_risk_classes"] = [gap["detail"] for gap in gaps]
+    return open_work
+
+
+def _refuse_open_work(open_work: dict[str, Any]) -> dict[str, Any]:
+    counts = []
+    if open_work.get("unresolved_surfaces"):
+        counts.append(f"{len(open_work['unresolved_surfaces'])} surface(s) left needs_follow_up")
+    if open_work.get("unexamined_risk_classes"):
+        classes = len(open_work["unexamined_risk_classes"])
+        counts.append(f"{classes} risk class(es) with no coverage row")
+    return {
+        "success": False,
+        "scan_completed": False,
+        "error": (
+            "Not finished: " + ", ".join(counts) + ". This scan has open work on record, so "
+            "finishing now would publish it as examined. Do ONE of these, then call "
+            "finish_scan again:\n"
+            "  (a) Dispatch a subagent for each item (create_agent) and let it close the row "
+            "with update_coverage. This is the right move when the work is merely unfinished "
+            "- an inventory you enumerated but never worked through (repositories, subdomains, "
+            "buckets, endpoints, accounts) is unfinished work, not a blocker.\n"
+            "  (b) If an item is genuinely blocked or out of scope, move it to its real "
+            "outcome with update_coverage and say why in its evidence.\n"
+            "  (c) If every remaining item is blocked and you have said so in its row, call "
+            "finish_scan again with unresolved_justification set to the reason. The report "
+            "will carry these as areas needing further review."
+        ),
+        **open_work,
+    }
 
 
 def _coverage_summary(agent_graph: dict[str, Any]) -> dict[str, Any]:
@@ -142,6 +205,7 @@ async def finish_scan(
     methodology: str,
     technical_analysis: str,
     recommendations: str,
+    unresolved_justification: str | None = None,
 ) -> str:
     """Finalize the scan — persist the customer-facing report.
 
@@ -197,14 +261,21 @@ async def finish_scan(
        chain after a serious attempt is acceptable; skipping the
        chaining reasoning, or ignoring a plausibly-related combination,
        is not.
-    5. **Coverage reconciliation.** Call ``list_coverage`` and check
-       what was actually assessed against the surfaces you enumerated
-       during reconnaissance. Every surface you dispatched work on
-       should have a coverage entry; anything still open should be a
-       ``needs_follow_up`` row, not a silent omission. If a significant
-       surface has no entry at all, dispatch an agent to cover it or
-       record it as ``needs_follow_up`` before finishing. The response
-       from this tool reports coverage counts and any unresolved rows.
+    5. **Coverage reconciliation — this call is REFUSED while work is
+       open.** Call ``list_coverage(outcome="needs_follow_up")`` and
+       check what was actually assessed against the surfaces you
+       enumerated during reconnaissance. Every surface you dispatched
+       work on should have an entry; anything still open should be a
+       ``needs_follow_up`` row, not a silent omission. This tool refuses
+       to finish while any such row stands, or while a risk class an
+       agent carried a skill for has no row at all — so close them
+       first, by dispatching a subagent to do the outstanding work
+       (``create_agent``) and letting it move the row with
+       ``update_coverage``. An inventory you enumerated but never worked
+       through — public repositories, subdomains, buckets, endpoints,
+       accounts — is unfinished work: dispatch it, do not justify it.
+       ``unresolved_justification`` exists only for items that are
+       genuinely blocked, and the reason is published with the report.
 
     **Final step before this call (mandatory): review the threat
     model.** Call ``get_threat_model`` for every target of the scan and
@@ -320,6 +391,10 @@ async def finish_scan(
         methodology: Frameworks, scope, and approach.
         technical_analysis: Consolidated findings + systemic themes.
         recommendations: Prioritized, actionable remediation.
+        unresolved_justification: Only when this call was refused for open
+            work and every remaining item is genuinely blocked: why none of
+            them can be closed. Leave it out otherwise - it is not a way to
+            skip work you simply have not done yet.
     """
     inner = ctx.context if isinstance(ctx.context, dict) else {}
     coordinator = coordinator_from_context(inner)
@@ -347,6 +422,13 @@ async def finish_scan(
             default=str,
         )
 
+    graph = await coordinator.snapshot() if coordinator is not None else {}
+    if not str(unresolved_justification or "").strip():
+        open_work = await asyncio.to_thread(_open_work, graph)
+        if open_work:
+            logger.info("finish_scan refused: open work on record (%s)", sorted(open_work))
+            return json.dumps(_refuse_open_work(open_work), ensure_ascii=False, default=str)
+
     result = await asyncio.to_thread(
         _do_finish,
         parent_id=parent_id,
@@ -354,7 +436,8 @@ async def finish_scan(
         methodology=methodology,
         technical_analysis=technical_analysis,
         recommendations=recommendations,
-        agent_graph=await coordinator.snapshot() if coordinator is not None else {},
+        agent_graph=graph,
+        unresolved_justification=unresolved_justification,
     )
     if (
         result.get("success")

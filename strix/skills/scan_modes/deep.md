@@ -44,6 +44,31 @@ Thorough understanding before exploitation. Test every parameter, every endpoint
 - Document rate limiting, WAF rules, security controls
 - Document complete application architecture as understood from outside
 
+## Phase 1b: Drain Every Inventory
+
+Reconnaissance produces lists. A list is the start of the work, not a result.
+
+For every collection you enumerate, process **every item** for the risk that made you
+enumerate it, and keep its coverage row `needs_follow_up` until you have:
+
+| Enumerated | Must be processed for |
+| --- | --- |
+| Public repos / projects on a git host | Secrets in files, in full commit history, and in CI config; internal hostnames; credentials in issues and snippets |
+| Subdomains / hosts | Takeover, exposed admin and debug services, stale TLS, directory listing |
+| Buckets / object stores | Public read and write, listable indexes, backups |
+| API endpoints and parameters | Authn, authz, injection — each one, not the convenient ones |
+| Accounts, roles, tenants | Cross-tenant and horizontal access |
+| Dependencies and packages | Known CVEs, typosquats, unpinned internal names |
+
+**Scale with batching, not with sampling.** 118 public repositories is a batched
+`gitleaks`/`trufflehog` run over clones, not a hand-picked eight. Write a loop. Spawn
+a subagent per slice of the list when one agent cannot hold it. Only when batching is
+genuinely impossible do you sample, and then you state the rule and why it is
+representative in the coverage row's evidence.
+
+A collection you listed and never worked through is unfinished work. `finish_scan`
+refuses while its row is open.
+
 ## Phase 2: Business Logic Deep Dive
 
 Create a complete storyboard of the application:

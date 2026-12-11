@@ -63,9 +63,20 @@ def _iter_run_dirs(base_dir: Path) -> list[Path]:
     return run_dirs
 
 
+def last_finding_at(vulnerabilities: list[Any]) -> str | None:
+    """When this run last filed a finding, as the findings timestamp them."""
+    stamps = [
+        str(v["timestamp"])
+        for v in vulnerabilities
+        if isinstance(v, dict) and isinstance(v.get("timestamp"), str)
+    ]
+    return max(stamps) if stamps else None
+
+
 def run_list_entry(run_dir: Path) -> dict[str, Any]:
     """Compact summary of a single run for the history list."""
     record = read_run_summary(run_dir)
+    vulnerabilities = read_vulnerabilities(run_dir)
     return {
         "name": record.get("run_name") or run_dir.name,
         "target": primary_target(record),
@@ -74,7 +85,10 @@ def run_list_entry(run_dir: Path) -> dict[str, Any]:
         "start_time": record.get("start_time"),
         "end_time": record.get("end_time"),
         "finished": bool(record.get("finished")),
-        "severity_counts": severity_counts(read_vulnerabilities(run_dir)),
+        "severity_counts": severity_counts(vulnerabilities),
+        # Sort key for the scan list: a scan rises when it finds something,
+        # never on an unrelated write to run.json.
+        "last_finding_at": last_finding_at(vulnerabilities),
     }
 
 

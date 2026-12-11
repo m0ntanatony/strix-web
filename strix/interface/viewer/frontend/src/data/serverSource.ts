@@ -267,6 +267,8 @@ export interface RunListEntry {
   end_time: string | null;
   finished: boolean;
   severity_counts: RunSeverityCounts;
+  /** When this scan last filed a finding; the server orders the list by it. */
+  last_finding_at?: string | null;
 }
 
 export interface LabRunMeta {

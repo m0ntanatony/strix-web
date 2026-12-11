@@ -122,6 +122,18 @@ _SKILL_PHRASINGS: dict[str, tuple[str, ...]] = {
         "rfi",
     ),
     "prototype_pollution": ("prototype pollution",),
+    "query_language_injection": (
+        "query language injection",
+        "query-language injection",
+        "expression injection",
+        "jsonpath",
+        "jmespath",
+        "odata",
+        "lucene",
+        "ldap injection",
+        "cypher",
+        "xpath",
+    ),
     "race_conditions": ("race condition", "toctou"),
     "rce": ("rce", "remote code execution", "code execution", "command injection"),
     "semantic_confusion": (

@@ -7,6 +7,7 @@ import base64
 import gzip
 import io
 import json
+import os
 import sys
 import threading
 import time
@@ -261,6 +262,36 @@ def test_cross_origin_and_non_json_posts_are_refused(web: tuple[Client, WebState
 
 
 # -- runs -----------------------------------------------------------------------
+
+
+def test_the_scan_list_is_ordered_by_findings_then_start_not_by_file_writes(
+    web: tuple[Client, WebState],
+) -> None:
+    # Repro: the list was sorted by run.json's mtime, which a running scan
+    # rewrites constantly, so rows jumped under the operator on every poll.
+    client, state = web
+    for name, start, found in (
+        ("old-find", "2026-01-01T00:00:00Z", "2026-03-01 09:00:00 UTC"),
+        ("new-find", "2026-01-02T00:00:00Z", "2026-03-02 09:00:00 UTC"),
+        ("quiet-new", "2026-06-01T00:00:00Z", None),
+        ("quiet-old", "2026-05-01T00:00:00Z", None),
+    ):
+        run_dir = _make_run(state.data_dir, name)
+        record = json.loads((run_dir / "run.json").read_text())
+        record["start_time"] = start
+        (run_dir / "run.json").write_text(json.dumps(record), encoding="utf-8")
+        findings = [{"id": "v1", "severity": "high", "timestamp": found}] if found else []
+        (run_dir / "vulnerabilities.json").write_text(json.dumps(findings), encoding="utf-8")
+    # Touch the quietest run last: under the old ordering it would lead the list.
+    os.utime(state.data_dir / "strix_runs" / "quiet-old" / "run.json", (9_000, 9_000))
+    client.login()
+
+    order = [r["name"] for r in client.request("/api/runs")[1]["runs"]]
+
+    # Scans that found something lead, newest finding first; the rest follow by start.
+    assert order == ["new-find", "old-find", "quiet-new", "quiet-old"]
+    # The same list again is the same order: nothing here moves with a file write.
+    assert [r["name"] for r in client.request("/api/runs")[1]["runs"]] == order
 
 
 def test_runs_listing_is_unlocked_and_downloads_work(web: tuple[Client, WebState]) -> None:

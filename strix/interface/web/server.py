@@ -313,6 +313,7 @@ class WebState:
                 resumable=activity["resumable"],
             )
             runs.append(entry)
+        runs.sort(key=_list_order, reverse=True)
         return {
             "locked": False,
             "count": len(runs),
@@ -331,6 +332,27 @@ class WebState:
         if log:
             payload["log"] = self.updater.log()
         return payload
+
+
+def _list_order(entry: dict[str, Any]) -> tuple[int, str, str]:
+    """Scan-list order, newest first (sorted with ``reverse=True``).
+
+    Ordering the list by the run file's mtime made every row jump: a running
+    scan rewrites ``run.json`` continuously, so each poll reshuffled the list
+    under the operator's cursor. Both keys here move only when something real
+    happens - a finding is filed, or a scan starts.
+
+    A scan that has found something outranks one that has not, so the newest
+    finding sits at the top. The two timestamps are written in different
+    formats, so they are never compared against each other.
+    """
+    found = entry.get("last_finding_at")
+    started = entry.get("start_time")
+    return (
+        1 if isinstance(found, str) and found else 0,
+        found if isinstance(found, str) else "",
+        started if isinstance(started, str) else "",
+    )
 
 
 # Smaller bodies are not worth compressing.

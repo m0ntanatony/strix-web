@@ -722,6 +722,7 @@ class ReportState:
         methodology: str,
         technical_analysis: str,
         recommendations: str,
+        unresolved_justification: str | None = None,
     ) -> None:
         self.scan_results = {
             "scan_completed": True,
@@ -731,6 +732,11 @@ class ReportState:
             "recommendations": recommendations.strip(),
             "success": True,
         }
+        # Why the scan ended with surfaces still open, when it did. Kept beside
+        # the ledger (coverage.json) that lists which ones.
+        justification = str(unresolved_justification or "").strip()
+        if justification:
+            self.scan_results["unresolved_justification"] = justification
 
         self.final_scan_result = self._format_final_scan_result(self.scan_results)
         self.run_record["scan_results"] = self.scan_results
